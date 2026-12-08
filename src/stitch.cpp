@@ -238,6 +238,93 @@ MotionEstimate classifyMotionCropped(const GrayView &prev, const GrayView &cur,
           best.error, confidence};
 }
 
+std::size_t pixelIndex(const GrayView &view, Axis axis, int along, int cross) {
+  return axis == Axis::Vertical
+             ? static_cast<std::size_t>(along) * view.width + cross
+             : static_cast<std::size_t>(cross) * view.width + along;
+}
+
+/// FNV-1a over every pixel of each line across the axis (a row for vertical
+/// motion, a column for horizontal).
+std::vector<std::uint64_t> lineHashes(const GrayView &view, Axis axis) {
+  std::vector<std::uint64_t> hashes(view.axisLen(axis), 0xcbf29ce484222325ull);
+  for (int along = 0; along < view.axisLen(axis); ++along)
+    for (int cross = 0; cross < view.crossLen(axis); ++cross)
+      hashes[along] = (hashes[along] ^ view.pixels[pixelIndex(view, axis, along, cross)]) *
+                      0x100000001b3ull;
+  return hashes;
+}
+
+/// The motion that reproduces `cur` from `prev` pixel for pixel, when exactly
+/// one shift does and standing still does not. Leading and trailing lines
+/// that did not change (fixed chrome) are left out, as the sampled matcher
+/// leaves them out, and the search covers the same shifts.
+std::optional<MotionEstimate> exactTranslation(const GrayView &prev,
+                                               const GrayView &cur, Axis axis,
+                                               std::optional<int> maxSourceDelta) {
+  const std::vector<std::uint64_t> before = lineHashes(prev, axis);
+  const std::vector<std::uint64_t> after = lineHashes(cur, axis);
+  const int axisLen = prev.axisLen(axis);
+  const int maxEdge = axisLen / kMaxStationaryScoringEdgeDen;
+  int lead = 0;
+  while (lead < maxEdge && before[lead] == after[lead])
+    ++lead;
+  int trail = 0;
+  while (trail < maxEdge && before[axisLen - 1 - trail] == after[axisLen - 1 - trail])
+    ++trail;
+  const int len = axisLen - lead - trail;
+  if (len < kMinOverlapPixels + kMinMotionPixels)
+    return std::nullopt;
+  const int minOverlap =
+      std::min(std::max(len / kMinOverlapDen, kMinOverlapPixels), len - 1);
+  const int sourceScale = prev.sourceScale(axis);
+  int maxShift = len - minOverlap;
+  if (maxSourceDelta)
+    maxShift = std::min(*maxSourceDelta / sourceScale, maxShift);
+
+  // Forward (positive) shifts pair line i + shift of `prev` with line i of
+  // `cur`, as scoreShift does, over the whole overlap.
+  const auto aligned = [&](int shift, auto &&sameLine) {
+    const int magnitude = std::abs(shift);
+    for (int i = lead; i < lead + len - magnitude; ++i) {
+      const int prevLine = shift >= 0 ? i + magnitude : i;
+      const int curLine = shift >= 0 ? i : i + magnitude;
+      if (!sameLine(prevLine, curLine))
+        return false;
+    }
+    return true;
+  };
+  const auto sameHash = [&](int prevLine, int curLine) {
+    return before[prevLine] == after[curLine];
+  };
+  if (aligned(0, sameHash))
+    return std::nullopt;
+  std::optional<int> found;
+  for (int shift = -maxShift; shift <= maxShift; ++shift) {
+    if (shift == 0 || !aligned(shift, sameHash))
+      continue;
+    if (found)
+      return std::nullopt; // periodic even pixel for pixel
+    found = shift;
+  }
+  const auto samePixels = [&](int prevLine, int curLine) {
+    for (int cross = 0; cross < prev.crossLen(axis); ++cross)
+      if (prev.pixels[pixelIndex(prev, axis, prevLine, cross)] !=
+          cur.pixels[pixelIndex(cur, axis, curLine, cross)])
+        return false;
+    return true;
+  };
+  if (!found || !aligned(*found, samePixels))
+    return std::nullopt;
+  const int sourceDelta = std::abs(*found) * sourceScale;
+  if (sourceDelta <= kMinMotionPixels)
+    return std::nullopt;
+  return MotionEstimate{
+      {*found > 0 ? MotionKind::Forward : MotionKind::Reverse, sourceDelta},
+      0.0,
+      kInf};
+}
+
 MotionEstimate classifyWithBound(const GrayView &prev, const GrayView &cur,
                                  Axis axis, std::optional<int> maxSourceDelta) {
   if (prev.width != cur.width || prev.height != cur.height ||
@@ -249,12 +336,23 @@ MotionEstimate classifyWithBound(const GrayView &prev, const GrayView &cur,
   if (axisLen < kMinOverlapPixels + kMinMotionPixels || crossLen < 2)
     return unmatchable();
   const StationaryEdges edges = stationaryScoringEdges(prev, cur, axis);
-  if (edges.lead + edges.trail > 0) {
-    const GrayView pc = prev.cropAxis(axis, edges.lead, axisLen - edges.trail);
-    const GrayView cc = cur.cropAxis(axis, edges.lead, axisLen - edges.trail);
-    return classifyMotionCropped(pc, cc, axis, maxSourceDelta);
-  }
-  return classifyMotionCropped(prev, cur, axis, maxSourceDelta);
+  const MotionEstimate sampled =
+      edges.lead + edges.trail > 0
+          ? classifyMotionCropped(
+                prev.cropAxis(axis, edges.lead, axisLen - edges.trail),
+                cur.cropAxis(axis, edges.lead, axisLen - edges.trail), axis,
+                maxSourceDelta)
+          : classifyMotionCropped(prev, cur, axis, maxSourceDelta);
+  // The samples skip the frame's outer twelfths and stride across the rest,
+  // so lines that differ only in a narrow column (line numbers beside
+  // repeated text) look unmoved to them, or aligned equally well at every
+  // multiple of the line height. Before either verdict stands, frames that
+  // differ at all are checked for an exact translation.
+  const bool undecided = sampled.motion.kind == MotionKind::Stationary ||
+                         sampled.motion.kind == MotionKind::Ambiguous;
+  if (!undecided || prev.pixels == cur.pixels)
+    return sampled;
+  return exactTranslation(prev, cur, axis, maxSourceDelta).value_or(sampled);
 }
 } // namespace
 

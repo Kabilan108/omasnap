@@ -8,7 +8,10 @@
 #include <QImage>
 #include <QPainter>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
 #include <utility>
 #include <cstring>
 #include <atomic>
@@ -495,6 +498,102 @@ bool runAutoCaptureChecks() {
 }
 } // namespace
 
+namespace {
+constexpr int kNumberedWidth = 400;
+constexpr int kNumberedPitch = 20;
+constexpr int kNumberedViewport = 300;
+constexpr QRgb kNumberedInk = 0xffdcdcdc;
+
+/// Lines whose text is identical and that differ only in a narrow column of
+/// line-number bits at the left edge, inside the margin the sampled matcher
+/// skips (fork issue #6).
+QImage numberedLinesDocument(int lines) {
+  QImage doc(kNumberedWidth, lines * kNumberedPitch, QImage::Format_RGB32);
+  doc.fill(0xff202020);
+  for (int line = 0; line < lines; ++line) {
+    for (int glyphRow = 4; glyphRow < 14; ++glyphRow) {
+      QRgb *row = reinterpret_cast<QRgb *>(
+          doc.scanLine(line * kNumberedPitch + glyphRow));
+      for (int bit = 0; bit < 7; ++bit)
+        if (((line + 1) >> bit) & 1)
+          std::fill_n(row + 4 + static_cast<std::ptrdiff_t>(bit) * 4, 4,
+                      kNumberedInk);
+      for (int x = 48; x < 368; ++x)
+        if ((x / 4 + glyphRow) % 3 != 0)
+          row[x] = kNumberedInk;
+    }
+  }
+  return doc;
+}
+
+/// A real scroll across near-identical numbered lines is motion, by exactly
+/// the distance scrolled, whether or not it is a whole number of lines; a
+/// change in place is not; and automatic capture stitches every line once.
+bool runNumberedLinesChecks() {
+  const QImage doc = numberedLinesDocument(60);
+  const auto window = [&](int top) {
+    return doc.copy(0, top, kNumberedWidth, kNumberedViewport)
+        .convertToFormat(QImage::Format_RGBA8888);
+  };
+  const auto gray = [&](const QImage &frame) {
+    return downsampleToGray(frame, Axis::Vertical);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "numbered lines: %s\n", what);
+    return false;
+  };
+  // The same page on its side, for a horizontal capture.
+  const auto sideways = [](const QImage &frame) {
+    QImage turned(frame.height(), frame.width(), QImage::Format_RGBA8888);
+    for (int y = 0; y < frame.height(); ++y)
+      for (int x = 0; x < frame.width(); ++x)
+        turned.setPixel(y, x, frame.pixel(x, y));
+    return turned;
+  };
+  for (const int step : {60, 66, 46}) {
+    const MotionEstimate est =
+        classifyMotion(gray(window(120)), gray(window(120 + step)), Axis::Vertical);
+    if (est.motion.kind != MotionKind::Forward || est.motion.delta != step)
+      return fail("a scroll was not read as forward motion by the scrolled distance");
+    const MotionEstimate across = classifyMotion(
+        downsampleToGray(sideways(window(120)), Axis::Horizontal),
+        downsampleToGray(sideways(window(120 + step)), Axis::Horizontal),
+        Axis::Horizontal);
+    if (across.motion.kind != MotionKind::Forward || across.motion.delta != step)
+      return fail("a sideways scroll was not read as motion by the scrolled distance");
+  }
+  // A cursor blinking in the number column is a change in place, not motion,
+  // so the end of the page is still found.
+  QImage blinked = window(900);
+  std::fill_n(reinterpret_cast<QRgb *>(blinked.scanLine(150)) + 4, 8, 0xffffffff);
+  if (classifyMotion(gray(window(900)), gray(blinked), Axis::Vertical).motion.kind !=
+      MotionKind::Stationary)
+    return fail("a change in place was read as motion");
+
+  AutoCapture session(Axis::Vertical);
+  if (session.feed(window(0)).event != AutoCapture::Event::Seeded)
+    return fail("the first frame did not seed");
+  int previous = 0;
+  for (const int top : {60, 126, 186, 252, 298, 360, 426, 480, 546, 600, 666,
+                        720, 786, 840, 900}) {
+    const AutoCapture::Outcome out = session.feed(window(top));
+    if (out.event != AutoCapture::Event::Appended ||
+        out.estimate.motion.delta != top - previous)
+      return fail("a step was not appended by the scrolled distance");
+    previous = top;
+  }
+  if (session.feed(blinked).event != AutoCapture::Event::StillOnce ||
+      session.feed(window(900)).event != AutoCapture::Event::ReachedEnd)
+    return fail("the end of the page was not confirmed");
+  QString error;
+  const QImage stitched = session.finish(error);
+  if (stitched.convertToFormat(QImage::Format_RGBA8888) !=
+      doc.convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch is not every line once, in order");
+  return true;
+}
+} // namespace
+
 /// A session that concluded because the screen went still can be picked up
 /// again: the bands it has are kept and the next scroll appends to them.
 bool checkAutoResume() {
@@ -785,6 +884,8 @@ bool runStitchChecks() {
   if (!runLookaheadChecks())
     return false;
   if (!runAutoCaptureChecks())
+    return false;
+  if (!runNumberedLinesChecks())
     return false;
 
   if (!checkAutoResume())
