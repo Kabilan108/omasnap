@@ -316,6 +316,18 @@ std::optional<MotionEstimate> exactTranslation(const GrayView &prev,
   };
   if (!found || !aligned(*found, samePixels))
     return std::nullopt;
+  // The shift proves motion only if the lines it compared changed in place:
+  // a blank stretch beside a blinking cursor matches itself shifted as well
+  // as unmoved.
+  const int magnitude = std::abs(*found);
+  const auto unmovedFrom = [&](int start) {
+    for (int i = start; i < start + len - magnitude; ++i)
+      if (before[i] != after[i])
+        return false;
+    return true;
+  };
+  if (unmovedFrom(lead) || unmovedFrom(lead + magnitude))
+    return std::nullopt;
   const int sourceDelta = std::abs(*found) * sourceScale;
   if (sourceDelta <= kMinMotionPixels)
     return std::nullopt;

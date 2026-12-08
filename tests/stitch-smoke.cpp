@@ -570,6 +570,25 @@ bool runNumberedLinesChecks() {
       MotionKind::Stationary)
     return fail("a change in place was read as motion");
 
+  // A still page with one line of text and a cursor blinking in the margin,
+  // below it: a shift that compares only blank lines must not count as motion.
+  QImage still(400, 600, QImage::Format_RGBA8888);
+  still.fill(Qt::white);
+  for (int y = 250; y < 260; ++y)
+    for (int x = 40; x < 360; x += 2)
+      still.setPixel(x, y, qRgb(0, 0, 0));
+  QImage cursor = still;
+  for (int y = 350; y < 362; ++y)
+    for (int x = 4; x < 8; ++x)
+      cursor.setPixel(x, y, qRgb(0, 0, 0));
+  if (classifyMotion(gray(still), gray(cursor), Axis::Vertical).motion.kind !=
+          MotionKind::Stationary ||
+      classifyMotion(downsampleToGray(sideways(still), Axis::Horizontal),
+                     downsampleToGray(sideways(cursor), Axis::Horizontal),
+                     Axis::Horizontal)
+              .motion.kind != MotionKind::Stationary)
+    return fail("a cursor blinking beside blank lines was read as motion");
+
   AutoCapture session(Axis::Vertical);
   if (session.feed(window(0)).event != AutoCapture::Event::Seeded)
     return fail("the first frame did not seed");
