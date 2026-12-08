@@ -40,6 +40,7 @@ PinSnapshotFile::~PinSnapshotFile() {
     QFile::remove(thumbnailPath(path_));
     QFile::remove(previewPath());
     QFile::remove(operationLogPath(previewPath()));
+    QDir(dragDirectory()).removeRecursively();
   }
   ::close(fd_);
 }
@@ -56,6 +57,21 @@ bool PinSnapshotFile::isOwnedPath(const QString &path) {
 }
 
 void PinSnapshotFile::preserveForEditor() { preserve_ = true; }
+
+QString PinSnapshotFile::publishDragFile(const QString &fileName) const {
+  const QDir directory(dragDirectory());
+  if (!directory.mkpath(QStringLiteral(".")))
+    return {};
+  QString target = directory.filePath(fileName);
+  QFile::remove(target);
+  // A hard link shares the preview's bytes, and a drop target that moves the
+  // file away leaves the preview itself in place.
+  if (::link(QFile::encodeName(previewPath()).constData(),
+             QFile::encodeName(target).constData()) == 0 ||
+      QFile::copy(previewPath(), target))
+    return target;
+  return {};
+}
 
 void PinSnapshotFile::finishSavedPreview(const OperationLog &log,
                                         const QString &savedPath) {

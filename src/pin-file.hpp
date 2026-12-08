@@ -20,7 +20,11 @@ public:
   [[nodiscard]] static QString thumbnailPath(const QString &path) {
     return path + QStringLiteral(".thumb.png");
   }
+  [[nodiscard]] QString dragDirectory() const { return path_ + QStringLiteral(".drag"); }
   [[nodiscard]] static bool isOwnedPath(const QString &path);
+  /** Offers the edited preview under `fileName` in this document's private
+   *  drag directory, without re-encoding it. Call on a worker. */
+  [[nodiscard]] QString publishDragFile(const QString &fileName) const;
   void preserveForEditor();
   /** Retires the originating preview after its saved replacement is ready.
    *  Call on the output worker, before publishing completion. */

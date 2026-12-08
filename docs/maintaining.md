@@ -113,7 +113,8 @@ Every live test covers these, besides the approved items:
 - Save As floating, and its file written;
 - auto scroll capture of a long page, with seamless text in the stitched result;
 - pin drag moves on release, `r` reveals the file selected in scout, drag-out names
-  the saved file, `e` edits and Esc returns the edits to the same pin.
+  the saved file, `e` edits and Esc returns the edits to the same pin, and drag-out
+  then offers `<saved name>-edited.png` with the edits.
 
 ## Tester notes
 
