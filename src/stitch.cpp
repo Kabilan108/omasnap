@@ -2,6 +2,7 @@
 #include "stitch.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cmath>
 #include <cstdint>
@@ -113,6 +114,11 @@ struct SearchSample {
 int crossMargin(int crossLen) {
   return std::min(crossLen / 12, std::max(0, crossLen - 1) / 2);
 }
+
+/// An outer cross margin left out of an exact search may disagree with the
+/// shift it found on at most this fraction of the compared lines: a strip (a
+/// scrollbar thumb, a tooltip), not page content.
+constexpr int kMaxStripLinesDen = 3;
 
 // unmatchable() sentinel.
 MotionEstimate unmatchable() {
@@ -244,37 +250,66 @@ std::size_t pixelIndex(const GrayView &view, Axis axis, int along, int cross) {
              : static_cast<std::size_t>(cross) * view.width + along;
 }
 
-/// FNV-1a over every pixel of each line across the axis (a row for vertical
-/// motion, a column for horizontal).
-std::vector<std::uint64_t> lineHashes(const GrayView &view, Axis axis) {
-  std::vector<std::uint64_t> hashes(view.axisLen(axis), 0xcbf29ce484222325ull);
+/// Each line across the axis (a row for vertical motion, a column for
+/// horizontal) in three parts: the outer margin the sampled matcher skips at
+/// the start of the cross axis, the middle, and the margin at its end.
+constexpr int kLineParts = 3;
+using LineParts = std::array<int, kLineParts + 1>;
+using LineHash = std::array<std::uint64_t, kLineParts>;
+
+/// FNV-1a over every pixel of each part of each line.
+std::vector<LineHash> lineHashes(const GrayView &view, Axis axis,
+                                 const LineParts &bounds) {
+  std::vector<LineHash> hashes(view.axisLen(axis));
   for (int along = 0; along < view.axisLen(axis); ++along)
-    for (int cross = 0; cross < view.crossLen(axis); ++cross)
-      hashes[along] = (hashes[along] ^ view.pixels[pixelIndex(view, axis, along, cross)]) *
-                      0x100000001b3ull;
+    for (int part = 0; part < kLineParts; ++part) {
+      std::uint64_t hash = 0xcbf29ce484222325ull;
+      for (int cross = bounds[part]; cross < bounds[part + 1]; ++cross)
+        hash = (hash ^ view.pixels[pixelIndex(view, axis, along, cross)]) *
+               0x100000001b3ull;
+      hashes[along][part] = hash;
+    }
   return hashes;
 }
 
-/// The motion that reproduces `cur` from `prev` pixel for pixel, when exactly
-/// one shift does and standing still does not. Leading and trailing lines
-/// that did not change (fixed chrome) are left out, as the sampled matcher
-/// leaves them out, and the search covers the same shifts.
-std::optional<MotionEstimate> exactTranslation(const GrayView &prev,
-                                               const GrayView &cur, Axis axis,
-                                               std::optional<int> maxSourceDelta) {
-  const std::vector<std::uint64_t> before = lineHashes(prev, axis);
-  const std::vector<std::uint64_t> after = lineHashes(cur, axis);
+/// The parts [first, last) of each line that an exact search compares.
+struct LineSpan {
+  int first = 0;
+  int last = kLineParts;
+};
+
+struct ExactSearch {
+  /// No shift, standing still included, reproduced the compared lines.
+  bool noShift = false;
+  /// Set when exactly one shift did, and it proves the frame moved.
+  std::optional<MotionEstimate> motion = std::nullopt;
+};
+
+/// Looks for the one shift that reproduces `cur` from `prev` pixel for pixel
+/// over the parts of each line in `span`. Leading and trailing lines that did
+/// not change there (fixed chrome) are left out, as the sampled matcher leaves
+/// them out, and the search covers the same shifts.
+ExactSearch exactSearch(const GrayView &prev, const GrayView &cur, Axis axis,
+                        std::optional<int> maxSourceDelta,
+                        const std::vector<LineHash> &before,
+                        const std::vector<LineHash> &after,
+                        const LineParts &bounds, LineSpan span) {
+  const auto sameHash = [&](int prevLine, int curLine) {
+    return std::equal(before[prevLine].begin() + span.first,
+                      before[prevLine].begin() + span.last,
+                      after[curLine].begin() + span.first);
+  };
   const int axisLen = prev.axisLen(axis);
   const int maxEdge = axisLen / kMaxStationaryScoringEdgeDen;
   int lead = 0;
-  while (lead < maxEdge && before[lead] == after[lead])
+  while (lead < maxEdge && sameHash(lead, lead))
     ++lead;
   int trail = 0;
-  while (trail < maxEdge && before[axisLen - 1 - trail] == after[axisLen - 1 - trail])
+  while (trail < maxEdge && sameHash(axisLen - 1 - trail, axisLen - 1 - trail))
     ++trail;
   const int len = axisLen - lead - trail;
   if (len < kMinOverlapPixels + kMinMotionPixels)
-    return std::nullopt;
+    return {};
   const int minOverlap =
       std::min(std::max(len / kMinOverlapDen, kMinOverlapPixels), len - 1);
   const int sourceScale = prev.sourceScale(axis);
@@ -294,47 +329,98 @@ std::optional<MotionEstimate> exactTranslation(const GrayView &prev,
     }
     return true;
   };
-  const auto sameHash = [&](int prevLine, int curLine) {
-    return before[prevLine] == after[curLine];
-  };
   if (aligned(0, sameHash))
-    return std::nullopt;
+    return {};
   std::optional<int> found;
   for (int shift = -maxShift; shift <= maxShift; ++shift) {
     if (shift == 0 || !aligned(shift, sameHash))
       continue;
     if (found)
-      return std::nullopt; // periodic even pixel for pixel
+      return {}; // periodic even pixel for pixel
     found = shift;
   }
+  if (!found)
+    return {.noShift = true};
   const auto samePixels = [&](int prevLine, int curLine) {
-    for (int cross = 0; cross < prev.crossLen(axis); ++cross)
+    for (int cross = bounds[span.first]; cross < bounds[span.last]; ++cross)
       if (prev.pixels[pixelIndex(prev, axis, prevLine, cross)] !=
           cur.pixels[pixelIndex(cur, axis, curLine, cross)])
         return false;
     return true;
   };
-  if (!found || !aligned(*found, samePixels))
-    return std::nullopt;
+  if (!aligned(*found, samePixels))
+    return {};
   // The shift proves motion only if the lines it compared changed in place:
   // a blank stretch beside a blinking cursor matches itself shifted as well
   // as unmoved.
   const int magnitude = std::abs(*found);
   const auto unmovedFrom = [&](int start) {
     for (int i = start; i < start + len - magnitude; ++i)
-      if (before[i] != after[i])
+      if (!sameHash(i, i))
         return false;
     return true;
   };
   if (unmovedFrom(lead) || unmovedFrom(lead + magnitude))
-    return std::nullopt;
-  const int sourceDelta = std::abs(*found) * sourceScale;
+    return {};
+  // A margin left out may disagree with the shift only on a strip of lines (a
+  // scrollbar thumb, a tooltip). Margin content that disagrees on more of
+  // them, such as line numbers that stood still, says the page did not move
+  // this way.
+  const int compared = len - magnitude;
+  for (int part = 0; part < kLineParts; ++part) {
+    if (part >= span.first && part < span.last)
+      continue;
+    int disagreeing = 0;
+    for (int i = lead; i < lead + compared; ++i)
+      if (before[*found >= 0 ? i + magnitude : i][part] !=
+          after[*found >= 0 ? i : i + magnitude][part])
+        ++disagreeing;
+    if (disagreeing > compared / kMaxStripLinesDen)
+      return {};
+  }
+  const int sourceDelta = magnitude * sourceScale;
   if (sourceDelta <= kMinMotionPixels)
+    return {};
+  return {.motion = MotionEstimate{
+              {*found > 0 ? MotionKind::Forward : MotionKind::Reverse, sourceDelta},
+              0.0,
+              kInf}};
+}
+
+/// The motion that reproduces `cur` from `prev` pixel for pixel, when exactly
+/// one shift does and standing still does not.
+///
+/// A strip that changes at one edge of the cross axis (a scrollbar thumb, a
+/// tooltip sliding out) spoils every shift over whole lines. When no shift,
+/// standing still included, reproduces whole lines, the search runs again
+/// without the outer margin at one end, then without the one at the other. A
+/// run decides only if it finds one shift and the margin it left out agrees
+/// with that shift on all but a strip of lines. Leaving out line numbers
+/// leaves several shifts, or one the numbers disagree with on most lines, so
+/// that run decides nothing. If both runs decide, they must agree.
+std::optional<MotionEstimate> exactTranslation(const GrayView &prev,
+                                               const GrayView &cur, Axis axis,
+                                               std::optional<int> maxSourceDelta) {
+  const int crossLen = prev.crossLen(axis);
+  const int margin = crossMargin(crossLen);
+  const LineParts bounds{0, margin, crossLen - margin, crossLen};
+  const std::vector<LineHash> before = lineHashes(prev, axis, bounds);
+  const std::vector<LineHash> after = lineHashes(cur, axis, bounds);
+  const auto search = [&](LineSpan span) {
+    return exactSearch(prev, cur, axis, maxSourceDelta, before, after, bounds,
+                       span);
+  };
+  const ExactSearch whole = search({});
+  if (!whole.noShift || margin == 0)
+    return whole.motion;
+  const std::optional<MotionEstimate> withoutStart = search({1, kLineParts}).motion;
+  const std::optional<MotionEstimate> withoutEnd =
+      search({0, kLineParts - 1}).motion;
+  if (withoutStart && withoutEnd &&
+      (withoutStart->motion.kind != withoutEnd->motion.kind ||
+       withoutStart->motion.delta != withoutEnd->motion.delta))
     return std::nullopt;
-  return MotionEstimate{
-      {*found > 0 ? MotionKind::Forward : MotionKind::Reverse, sourceDelta},
-      0.0,
-      kInf};
+  return withoutStart ? withoutStart : withoutEnd;
 }
 
 MotionEstimate classifyWithBound(const GrayView &prev, const GrayView &cur,
