@@ -271,6 +271,69 @@ bool runPinRevealSmoke(QString &error) {
     error = QStringLiteral("Closing the saved preview damaged its durable PNG");
     return false;
   }
+  // After an edit returns, drag-out hands over the edited image under the
+  // saved screenshot's name, in the private runtime directory. The saved PNG
+  // stays as it was. An unsaved capture still gets a readable name.
+  QImage editedImage = image;
+  for (const QString &savedAs : {chosen, QString()}) {
+    QString dropped;
+    {
+      const QString pinned = pinnedSnapshotPath(4);
+      if (!savePinnedSnapshot(image, pinned, image.size(), error, {}, savedAs))
+        return false;
+      PinWindow pin(pinDisplayImage(image), pinned, QSize(200, 113), PinLifetime::Timed);
+      pin.show();
+      drain();
+      auto document = copyPinDocument(pinned, error);
+      OperationLog working;
+      if (!document ||
+          !loadOperationLog(operationLogPath(document->path()), working, error))
+        return false;
+      pin.pinDocument_ = document;
+      pin.documentFiles_.addPath(operationLogPath(document->path()));
+      // Rounds of editing refresh the file under the same name.
+      for (const QColor color : {Qt::yellow, Qt::magenta}) {
+        editedImage.fill(color);
+        if (!savePinnedSnapshot(editedImage, document->previewPath(), editedImage.size(), error) ||
+            !saveOperationLog(operationLogPath(document->path()), working, error))
+          return false;
+        if (!QTest::qWaitFor([&] {
+              drain();
+              return pin.image_.pixelColor(0, 0) == color;
+            }, 3000)) {
+          error = QStringLiteral("An edit did not return to its pin");
+          return false;
+        }
+      }
+      dropped = pin.dragFilePath();
+      const QFileInfo file(dropped);
+      const QString name = file.fileName();
+      const bool readable =
+          savedAs.isEmpty()
+              ? !name.startsWith(QLatin1StringView("pin-")) &&
+                    name.endsWith(QLatin1StringView("-edited.png"))
+              : name == QFileInfo(savedAs).completeBaseName() +
+                            QStringLiteral("-edited.png");
+      if (!readable || !file.absoluteFilePath().startsWith(secureRuntimeDirectory() + '/') ||
+          QImage(dropped).convertToFormat(editedImage.format()) != editedImage) {
+        error = QStringLiteral("Dragging an edited pin offered %1, not its edited image "
+                               "under a readable name")
+                    .arg(dropped);
+        return false;
+      }
+      if (!savedAs.isEmpty() &&
+          QImage(savedAs).convertToFormat(image.format()) != image) {
+        error = QStringLiteral("Preparing an edited drag changed the saved screenshot");
+        return false;
+      }
+      pin.close();
+      drain();
+    }
+    if (QFileInfo::exists(dropped)) {
+      error = QStringLiteral("Closing an edited pin left its drag file behind");
+      return false;
+    }
+  }
   // Public --pin files need not already be PNGs. Copy still offers a PNG
   // containing the full image, without changing or deleting the user file.
   const QString bitmap = files.filePath(QStringLiteral("user.bmp"));
