@@ -526,6 +526,15 @@ QImage numberedLinesDocument(int lines) {
   return doc;
 }
 
+/// The same page on its side, for a horizontal capture.
+QImage sideways(const QImage &frame) {
+  QImage turned(frame.height(), frame.width(), QImage::Format_RGBA8888);
+  for (int y = 0; y < frame.height(); ++y)
+    for (int x = 0; x < frame.width(); ++x)
+      turned.setPixel(y, x, frame.pixel(x, y));
+  return turned;
+}
+
 /// A real scroll across near-identical numbered lines is motion, by exactly
 /// the distance scrolled, whether or not it is a whole number of lines; a
 /// change in place is not; and automatic capture stitches every line once.
@@ -541,14 +550,6 @@ bool runNumberedLinesChecks() {
   const auto fail = [](const char *what) {
     std::fprintf(stderr, "numbered lines: %s\n", what);
     return false;
-  };
-  // The same page on its side, for a horizontal capture.
-  const auto sideways = [](const QImage &frame) {
-    QImage turned(frame.height(), frame.width(), QImage::Format_RGBA8888);
-    for (int y = 0; y < frame.height(); ++y)
-      for (int x = 0; x < frame.width(); ++x)
-        turned.setPixel(y, x, frame.pixel(x, y));
-    return turned;
   };
   for (const int step : {60, 66, 46}) {
     const MotionEstimate est =
@@ -609,6 +610,117 @@ bool runNumberedLinesChecks() {
   if (stitched.convertToFormat(QImage::Format_RGBA8888) !=
       doc.convertToFormat(QImage::Format_RGBA8888))
     return fail("the stitch is not every line once, in order");
+  return true;
+}
+
+constexpr QRgb kThumbInk = 0xff909090;
+constexpr int kThumbWidth = 6;
+
+/// The page as a viewer with a scrollbar shows it at `top`: a thumb at the
+/// right edge, inside the margin the sampled matcher skips, placed as a
+/// scrollbar places it, and with `bothEdges` a second one at the left edge.
+QImage withScrollbar(const QImage &doc, int top, bool bothEdges = false) {
+  QImage frame = doc.copy(0, top, kNumberedWidth, kNumberedViewport)
+                     .convertToFormat(QImage::Format_RGBA8888);
+  const int length = kNumberedViewport * kNumberedViewport / doc.height();
+  const int start = top * (kNumberedViewport - length) /
+                    (doc.height() - kNumberedViewport);
+  for (int y = start; y < start + length; ++y) {
+    QRgb *row = reinterpret_cast<QRgb *>(frame.scanLine(y));
+    std::fill_n(row + kNumberedWidth - kThumbWidth - 2, kThumbWidth, kThumbInk);
+    if (bothEdges)
+      std::fill_n(row, 4, kThumbInk);
+  }
+  return frame;
+}
+
+/// A strip that changes at one edge of the region (a scrollbar thumb that
+/// moves with the page, a tooltip sliding out of a corner) does not hide the
+/// motion of near-identical numbered lines, and automatic capture of such a
+/// page stitches every line once. Edge strips never stand in for the page: a
+/// thumb at each edge, or a still page beside a strip of another pane that
+/// scrolls, is not read as a shift the page did not make.
+bool runEdgeStripChecks() {
+  const auto gray = [](const QImage &frame) {
+    return downsampleToGray(frame, Axis::Vertical);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "edge strip: %s\n", what);
+    return false;
+  };
+  const auto movedBy = [](const MotionEstimate &est, int step) {
+    return est.motion.kind == MotionKind::Forward && est.motion.delta == step;
+  };
+  const QImage doc = numberedLinesDocument(240);
+  for (const int step : {60, 66, 46}) {
+    const QImage before = withScrollbar(doc, 1200);
+    const QImage after = withScrollbar(doc, 1200 + step);
+    if (!movedBy(classifyMotion(gray(before), gray(after), Axis::Vertical), step))
+      return fail("a scroll beside a moving thumb was not read by the scrolled distance");
+    if (!movedBy(classifyMotion(downsampleToGray(sideways(before), Axis::Horizontal),
+                                downsampleToGray(sideways(after), Axis::Horizontal),
+                                Axis::Horizontal),
+                 step))
+      return fail("a sideways scroll beside a moving thumb was not read by the "
+                  "scrolled distance");
+    QImage tooltip = before;
+    QPainter(&tooltip).fillRect(kNumberedWidth - 28, kNumberedViewport - 13, 28,
+                                13, QColor(0x14, 0x14, 0x18));
+    if (!movedBy(classifyMotion(gray(tooltip), gray(after), Axis::Vertical), step))
+      return fail("a scroll as a tooltip left the corner was not read by the "
+                  "scrolled distance");
+  }
+
+  AutoCapture session(Axis::Vertical);
+  if (session.feed(withScrollbar(doc, 0)).event != AutoCapture::Event::Seeded)
+    return fail("the first frame did not seed");
+  const int bottom = doc.height() - kNumberedViewport;
+  int top = 0;
+  for (int i = 0; top < bottom; ++i) {
+    const int next = std::min(bottom, top + (i % 3 == 0 ? 60 : i % 3 == 1 ? 66 : 54));
+    const AutoCapture::Outcome out = session.feed(withScrollbar(doc, next));
+    if (out.event != AutoCapture::Event::Appended ||
+        out.estimate.motion.delta != next - top)
+      return fail("a step beside a moving thumb was not appended by the scrolled "
+                  "distance");
+    top = next;
+  }
+  if (session.feed(withScrollbar(doc, bottom)).event !=
+          AutoCapture::Event::StillOnce ||
+      session.feed(withScrollbar(doc, bottom)).event !=
+          AutoCapture::Event::ReachedEnd)
+    return fail("the end of the page beside a thumb was not confirmed");
+  QString error;
+  const QImage stitched = session.finish(error);
+  const int page = kNumberedWidth - kThumbWidth - 2;
+  if (stitched.size() != doc.size() ||
+      stitched.copy(0, 0, page, doc.height()).convertToFormat(QImage::Format_RGBA8888) !=
+          doc.copy(0, 0, page, doc.height()).convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch beside a thumb is not every line once, in order");
+
+  // On a short page the thumbs move a whole line for this step, so a search
+  // without the numbers would line up the thumbs instead.
+  const QImage shortDoc = numberedLinesDocument(60);
+  const MotionEstimate both =
+      classifyMotion(gray(withScrollbar(shortDoc, 120, true)),
+                     gray(withScrollbar(shortDoc, 200, true)), Axis::Vertical);
+  if ((both.motion.kind == MotionKind::Forward ||
+       both.motion.kind == MotionKind::Reverse) &&
+      !movedBy(both, 80))
+    return fail("thumbs at both edges were read as a shift the page did not make");
+
+  // Another pane at the right edge of the region scrolls by whole lines while
+  // the page stands still.
+  QImage still = shortDoc.copy(0, 600, kNumberedWidth, kNumberedViewport)
+                     .convertToFormat(QImage::Format_RGBA8888);
+  QImage beside = still;
+  QPainter(&still).drawImage(QPoint(kNumberedWidth - 30, 0), shortDoc,
+                             QRect(4, 300, 28, kNumberedViewport));
+  QPainter(&beside).drawImage(QPoint(kNumberedWidth - 30, 0), shortDoc,
+                              QRect(4, 360, 28, kNumberedViewport));
+  if (classifyMotion(gray(still), gray(beside), Axis::Vertical).motion.kind !=
+      MotionKind::Stationary)
+    return fail("a still page beside a scrolling strip was read as motion");
   return true;
 }
 } // namespace
@@ -905,6 +1017,8 @@ bool runStitchChecks() {
   if (!runAutoCaptureChecks())
     return false;
   if (!runNumberedLinesChecks())
+    return false;
+  if (!runEdgeStripChecks())
     return false;
 
   if (!checkAutoResume())
