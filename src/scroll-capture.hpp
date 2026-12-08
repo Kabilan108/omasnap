@@ -215,6 +215,11 @@ private:
   Grip activeGrip_ = Grip::None;
   QRect gripStartRegion_;
   QPoint gripStartPoint_;
+  /// Buttons down on the overlay, from its own press and release events.
+  Qt::MouseButtons heldButtons_ = Qt::NoButton;
+  /// An auto start chosen while a button was down (the press on Auto or
+  /// Continue), holding its `continuing`: it runs on that button's release.
+  std::optional<bool> injectorAwaitingRelease_;
 
   std::unique_ptr<Worker> worker_;
   QFuture<void> workerFuture_;

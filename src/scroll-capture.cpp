@@ -338,12 +338,20 @@ void ScrollCapturePanel::startManualCapture() {
 }
 
 void ScrollCapturePanel::startInjector(bool continuing) {
+  setStatus(QStringLiteral("Starting auto-scroll… · keep the pointer still"));
+  // Auto and Continue act on the press, so its button is usually still down.
+  // While it is, the compositor holds the pointer's focus on this overlay, and
+  // Niri does not hand focus to the page on release either: a pointer parked
+  // before the release sends every injected wheel to the overlay.
+  if (heldButtons_ != Qt::NoButton) {
+    injectorAwaitingRelease_ = continuing;
+    return;
+  }
   injectorStop_ = std::make_shared<std::atomic<bool>>(false);
   handshake_ = std::make_shared<stitch::CaptureHandshake>();
   const auto stop = injectorStop_;
   const auto handshake = handshake_;
   const auto [parkX, parkY] = autoScrollParkPoint();
-  setStatus(QStringLiteral("Starting auto-scroll… · keep the pointer still"));
   // Let the input hole reach the compositor first.
   // The token also invalidates a pending timer when Back/Cancel is pressed.
   QTimer::singleShot(kChromeSettleMs, this,
@@ -394,6 +402,7 @@ void ScrollCapturePanel::startInjector(bool continuing) {
 }
 
 void ScrollCapturePanel::stopWorker() {
+  injectorAwaitingRelease_.reset();
   stopRequested_ = true;
   if (injectorStop_)
     injectorStop_->store(true, std::memory_order_release);
@@ -1144,6 +1153,7 @@ void ScrollCapturePanel::leaveEvent(QEvent *event) {
 }
 
 void ScrollCapturePanel::mousePressEvent(QMouseEvent *event) {
+  heldButtons_ = event->buttons();
   if (event->button() == Qt::RightButton) {
     cancel();
     return;
@@ -1218,6 +1228,13 @@ void ScrollCapturePanel::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void ScrollCapturePanel::mouseReleaseEvent(QMouseEvent *event) {
+  heldButtons_ = event->buttons();
+  if (heldButtons_ == Qt::NoButton && injectorAwaitingRelease_) {
+    const bool continuing = *injectorAwaitingRelease_;
+    injectorAwaitingRelease_.reset();
+    startInjector(continuing);
+    return;
+  }
   if (event->button() == Qt::LeftButton && activeGrip_ != Grip::None) {
     activeGrip_ = Grip::None;
     applyInputRegion();

@@ -166,7 +166,9 @@ watcher starts capture or reports setup failure on the GUI thread. Each attempt
 owns copied inputs and its own shared stop token; Back, Cancel and destruction
 cancel it without waiting for setup. A stale completion cannot start capture in
 a later session. The injection thread checks cancellation during its initial
-settle, before parking the pointer.
+settle, before parking the pointer. Start and Continue act on the press, so
+setup waits for that button's release: a pointer parked while it is down stays
+focused on the overlay (see [platform-scope.md](platform-scope.md)).
 
 Backend setup and injection still need live Niri verification when changed:
 offscreen tests cover responsiveness, cancellation, stale completions and panel
