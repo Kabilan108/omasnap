@@ -6159,6 +6159,10 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       error = QStringLiteral("Select overlay did not list the shelved capture");
       return false;
     }
+    if (editor.recentsHiddenForTest()) {
+      error = QStringLiteral("Shelf check needs the opted-into shelf shown");
+      return false;
+    }
     const QPoint restingOnStack =
         editor.recentCardRectForTest(0).center().toPoint();
     QCursor::setPos(editor.mapToGlobal(restingOnStack));
@@ -6293,6 +6297,13 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
     }
     again.close();
     finishSavingStateMarkers();
+    const QString shownMarker =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
+            .filePath(QStringLiteral("recents-shown"));
+    if (QFile::exists(shownMarker)) {
+      error = QStringLiteral("Hiding the recents shelf was not remembered");
+      return false;
+    }
     {
       CaptureEditor hidden(capture, CaptureEditor::CaptureMode::Region);
       hidden.resize(800, 600);
@@ -6309,6 +6320,11 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       if (hidden.recentsHiddenForTest() ||
           hidden.recentCardRectForTest(0).isNull()) {
         error = QStringLiteral("H did not bring the recents shelf back");
+        return false;
+      }
+      finishSavingStateMarkers();
+      if (!QFile::exists(shownMarker)) {
+        error = QStringLiteral("Showing the recents shelf was not remembered");
         return false;
       }
       // Past selection, H is the highlighter and types into a text draft.
