@@ -33,6 +33,11 @@ bool imageIsUniform(const QImage &image) {
 }
 } // namespace
 
+int fittedNotchesPerTick(int extent, double perNotch) {
+  const double notches = std::floor(extent * kMaxStepFraction / std::max(perNotch, 1.0));
+  return std::clamp(static_cast<int>(notches), 1, kMaxNotchesPerTick);
+}
+
 // --- AutoStepCalibration ------------------------------------------------------
 
 void AutoStepCalibration::recordVerifiedNormalStep(int delta) {

@@ -25,6 +25,16 @@ inline constexpr int kAutoEndConfirmationProbes = 2;
 inline constexpr int kNotchesPerTick = 3;
 inline constexpr int kMaxNotchesPerTick = 12;
 inline constexpr int kProbeNotches = 1;
+/// Largest fraction of the region one automatic step may travel. A tick the
+/// page misses (a late paint, a swallowed wheel event) lands on top of the
+/// next one, so two steps must still leave the matcher its minimum overlap,
+/// with room for unchanged edges it leaves out and steps that run long.
+inline constexpr double kMaxStepFraction = 0.30;
+static_assert(2 * kMaxStepFraction < 1.0 - 1.0 / kMinOverlapDen);
+/// Notches per normal tick once one notch is known to move `perNotch` px
+/// across a region `extent` px long: as many as keep a step within
+/// kMaxStepFraction of the region, and at least one.
+[[nodiscard]] int fittedNotchesPerTick(int extent, double perNotch);
 
 /// Short history of fully verified normal auto-scroll steps. At a confirmed
 /// endpoint the final partial movement cannot exceed a stable full step,

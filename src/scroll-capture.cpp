@@ -28,8 +28,6 @@
 #include <algorithm>
 #include <QElapsedTimer>
 
-#include <cmath>
-
 namespace {
 /// Poll cadence of the capture loop.
 constexpr int kCaptureIntervalMs = 100;
@@ -49,10 +47,6 @@ constexpr int kGrabTimeoutMs = 400;
 constexpr int kMotionWaitMs = 700;
 constexpr int kSettleGrabMs = 120;
 constexpr int kMaxSettleMs = 2000;
-/// Fraction of the region an automatic step should travel. Overlap is what
-/// the stitcher aligns on; half the region leaves it plenty at any scroll
-/// speed, and the notch count is fitted to it after the first verified step.
-constexpr double kTargetStepFraction = 0.45;
 constexpr int kMinRegion = 32; // logical px
 /// How far outside the region its grips and its draggable border reach. The
 /// region itself has to stay untouched: it is what the capture crops.
@@ -589,8 +583,8 @@ void ScrollCapturePanel::autoCaptureLoop() {
     w.lastCycle = cycle;
     // Fit the step to the page after the first verified forward step: one
     // notch moves a different distance in every application (and with every
-    // scroll_factor), and the stitcher needs the frames to overlap by about
-    // half whatever that turns out to be.
+    // scroll_factor), and the stitcher needs the frames to overlap even when
+    // a missed tick doubles the next step.
     // A verified step arrives as Appended (its delta in the estimate) or,
     // after a probe, as Committed (first tick then the one-notch probe: the
     // probe is the cleaner per-notch figure).
@@ -605,9 +599,7 @@ void ScrollCapturePanel::autoCaptureLoop() {
       const int extent = axis_ == stitch::Axis::Vertical
                              ? w.regionPhysical.height()
                              : w.regionPhysical.width();
-      const int fitted = static_cast<int>(
-          std::lround(extent * kTargetStepFraction / std::max(perNotch, 1.0)));
-      w.notchesPerTick = std::clamp(fitted, 1, stitch::kMaxNotchesPerTick);
+      w.notchesPerTick = stitch::fittedNotchesPerTick(extent, perNotch);
       w.autoSession.setNotchesPerTick(w.notchesPerTick);
       w.notchesFitted = true;
       qInfo().noquote() << QStringLiteral("auto: %1 px per notch, region %2 px, "

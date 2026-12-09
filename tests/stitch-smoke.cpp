@@ -939,6 +939,112 @@ bool runRepeatedLinesChecks() {
     return fail("a pane scrolling beside a still page kept capture from ending");
   return true;
 }
+
+constexpr int kProseWidth = 640;
+constexpr int kProsePitch = 25;
+
+/// Paragraphs of monospace text in a dark theme, as a viewer shows a README:
+/// lines mostly unlike each other, yet text shifted by a wrong distance still
+/// matches about as well as the README recheck's spliced seams did.
+QImage proseDocument(int lines, std::uint32_t seed) {
+  QImage doc(kProseWidth, lines * kProsePitch, QImage::Format_RGB32);
+  doc.fill(0xff202024);
+  std::uint32_t state = seed * 2654435761u + 1;
+  const auto next = [&state] {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  int paragraphLeft = 0;
+  for (int line = 0; line < lines; ++line) {
+    if (paragraphLeft == 0) {
+      paragraphLeft = 2 + static_cast<int>(next() % 6);
+      continue;
+    }
+    --paragraphLeft;
+    const int chars = 12 + static_cast<int>(next() % 50);
+    for (int c = 0; c < chars; ++c) {
+      if (next() % 6 == 0)
+        continue;
+      const std::uint32_t glyph = next();
+      for (int glyphY = 0; glyphY < 14; ++glyphY) {
+        QRgb *row = reinterpret_cast<QRgb *>(
+            doc.scanLine(line * kProsePitch + 6 + glyphY));
+        for (int glyphX = 0; glyphX < 7; ++glyphX)
+          if ((glyph >> ((glyphY / 2) * 4 + glyphX / 2)) & 1 &&
+              (glyphX + glyphY) % 3 != 0)
+            row[4 + c * 10 + glyphX] = 0xffd0d0d0;
+      }
+    }
+  }
+  return doc;
+}
+
+/// A wheel tick the page misses (a late paint, a swallowed event) lands on
+/// top of the next one. At the cadence of the README recheck, 600 px a tick
+/// across a 1336 px region, the doubled step leaves less overlap than the
+/// matcher may use, and the probe that follows must not commit a seam it only
+/// guessed: the capture pauses, or appends what the page really did. At the
+/// fitted cadence the doubled step still overlaps and is appended exactly.
+bool runMissedTickChecks() {
+  constexpr int kRegion = 1336;
+  constexpr int kNotch = 75;
+  const auto fail = [](const char *what, std::uint32_t page) {
+    std::fprintf(stderr, "missed tick (page %u): %s\n", page, what);
+    return false;
+  };
+  const auto capture = [&](std::uint32_t page, int step, bool mustAppend) {
+    const QImage doc = proseDocument(160, page);
+    const auto window = [&](int top) {
+      return doc.copy(0, top, kProseWidth, kRegion)
+          .convertToFormat(QImage::Format_RGBA8888);
+    };
+    AutoCapture session(Axis::Vertical);
+    const int missed = kNotch + 2 * step;
+    const int last = missed + 2 * step + kNotch;
+    for (const int top : {0, kNotch, kNotch + step, missed, missed, missed + 2 * step,
+                          last}) {
+      const AutoCapture::Event event = session.feed(window(top)).event;
+      if (event == AutoCapture::Event::Paused || event == AutoCapture::Event::Halted) {
+        if (mustAppend)
+          return fail("the doubled step stopped the capture", page);
+        session.abandonPause();
+        break;
+      }
+    }
+    QString error;
+    const QImage stitched = session.finish(error);
+    if (stitched.isNull() ||
+        stitched.convertToFormat(QImage::Format_RGBA8888) !=
+            doc.copy(0, 0, kProseWidth, stitched.height())
+                .convertToFormat(QImage::Format_RGBA8888))
+      return fail("a band the page did not make was committed", page);
+    if (mustAppend && stitched.height() != last + kRegion)
+      return fail("the doubled step was not appended", page);
+    return true;
+  };
+  for (std::uint32_t page = 1; page <= 3; ++page) {
+    if (!capture(page, 600, false))
+      return false;
+    if (!capture(page, kNotch * fittedNotchesPerTick(kRegion, kNotch), true))
+      return false;
+  }
+
+  // Whatever one notch moves, two fitted steps stay within the matcher's
+  // reach of a region with no unchanged edges.
+  for (const int extent : {120, 300, 600, 1336, 2160}) {
+    const int reach = extent - std::max(extent / kMinOverlapDen, kMinOverlapPixels);
+    for (const double perNotch : {7.0, 15.0, 33.0, 53.5, 75.0, 79.0, 120.0}) {
+      const int notches = fittedNotchesPerTick(extent, perNotch);
+      if (notches > 1 && 2 * notches * perNotch > reach) {
+        std::fprintf(stderr, "missed tick: %d notches of %.1f px overreach a %d px "
+                             "region when doubled\n",
+                     notches, perNotch, extent);
+        return false;
+      }
+    }
+  }
+  return true;
+}
 } // namespace
 
 /// A session that concluded because the screen went still can be picked up
@@ -1239,6 +1345,8 @@ bool runStitchChecks() {
   if (!runEdgeStripChecks())
     return false;
   if (!runRepeatedLinesChecks())
+    return false;
+  if (!runMissedTickChecks())
     return false;
 
   if (!checkAutoResume())
