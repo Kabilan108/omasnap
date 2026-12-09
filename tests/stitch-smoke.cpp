@@ -172,14 +172,68 @@ bool runLookaheadChecks() {
         !(*resolution.path == ForwardMatchPath{54, 18, 0.0}))
       return false;
   }
-  // Non-canonical cadence with matcher-grade errors is still accepted.
+  // A seam just past the error an Ambiguous pair may have poisons every path
+  // too: the lookahead chooses among close matches, never a poor one.
+  {
+    const double weak = kMaxAmbiguousError + 0.01;
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{54, 0.0}, {126, 0.0}}, false, 240),
+        literalSet({{18, weak}, {90, weak}}, false, 240),
+        literalSet({{72, 0.0}, {144, 0.0}, {216, 0.0}}, false, 240), true);
+    if (resolution.tag != Tag::Unresolved || !resolution.path)
+      return false;
+  }
+  // Non-canonical cadence with close matches is still accepted.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{420, 0.5}, {700, 0.525}}, true, 1200),
+        literalSet({{360, 0.625}, {640, 0.6625}}, false, 1200),
+        literalSet({{780, 0.75}, {1060, 0.8125}}, false, 1200), true);
+    if (resolution.tag != Tag::LowErrorPeriodic || !resolution.path ||
+        !(*resolution.path == ForwardMatchPath{420, 360, 1.875}))
+      return false;
+  }
+  // The same seams matched only as poorly as a random line of prose (the
+  // README recheck's 825 px seam had error 7.8) are kept as best effort and
+  // never committed.
   {
     const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
         literalSet({{420, 4.0}, {700, 4.2}}, true, 1200),
         literalSet({{360, 5.0}, {640, 5.3}}, false, 1200),
         literalSet({{780, 6.0}, {1060, 6.5}}, false, 1200), true);
-    if (resolution.tag != Tag::LowErrorPeriodic ||
+    if (resolution.tag != Tag::Unresolved || !resolution.path ||
         !(*resolution.path == ForwardMatchPath{420, 360, 15.0}))
+      return false;
+  }
+  // Nor is one whose sum the cumulative search cannot reach.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{825, 7.8}}, false, 891), literalSet({{75, 0.0}}, false, 891),
+        literalSet({{671, 8.1}}, false, 891), true);
+    if (resolution.tag != Tag::Unresolved)
+      return false;
+  }
+
+  // A probe that stood still ends the capture only at a seam that matches
+  // closely: a lone poor candidate is neither a unique basin nor a physically
+  // bounded one, so the end pauses instead of committing it.
+  {
+    const GrayView frame = uniqueDocumentGray(0);
+    ForwardCandidateSet first;
+    first.candidates = {{60, 8.0}};
+    first.searchMaxDelta = 240;
+    const ForwardLookahead pending(frame, frame, Axis::Vertical, first,
+                                   {{MotionKind::Unmatchable, 0}, 8.0, 1.0});
+    if (pending.uniqueCandidateAtMost(100))
+      return false;
+    const ForwardLookaheadResolution resolution = pending.resolveAuto(frame);
+    if (resolution.tag != Tag::StationaryProbe || !resolution.firstMatch ||
+        resolution.firstMatch->tag != StationaryProbeFirstMatch::Tag::Ambiguous ||
+        resolution.firstMatch->candidate)
+      return false;
+    const AutoProbeDecision decision = autoProbeDecision(resolution, 1, std::nullopt);
+    if (decision.kind != AutoProbeDecision::Kind::Pause ||
+        decision.pauseReason != AutoProbeDecision::PauseReason::Stationary)
       return false;
   }
 
