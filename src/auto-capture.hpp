@@ -36,8 +36,8 @@ inline constexpr int kProbeNotches = 1;
 /// - Short regions. A region shorter than one notch's travel divided by this
 ///   fraction still takes one notch, which already travels more than this
 ///   fraction; doubled, it can be out of reach.
-/// In both cases the doubled step is left to the cadence check in streaming
-/// and to the lookahead, which stop the capture rather than commit an alias.
+/// In both cases the doubled step can only match poorly, and streaming and
+/// the lookahead stop the capture rather than commit an alias.
 inline constexpr double kMaxStepFraction = 0.30;
 static_assert(2 * kMaxStepFraction < 1.0 - 1.0 / kMinOverlapDen);
 /// Notches per normal tick once one notch is known to move `perNotch` px
@@ -160,11 +160,7 @@ public:
   /// first frame too when the first tick is not kNotchesPerTick.
   void setNotchesPerTick(int notches);
   /// A streaming step that matches only poorly (error above
-  /// kMaxAmbiguousError) is committed only when it is as long as the ticks
-  /// since the last committed frame made it: each as long as the last closely
-  /// matched one-tick step at this notch count. Anything else, including any
-  /// such step before one tick has been measured, pauses with the step as the
-  /// best effort.
+  /// kMaxAmbiguousError) pauses with the step as the best effort.
   [[nodiscard]] Outcome feed(const QImage &cropped);
   /// Commit the paused best-effort path (an unverified seam the user chose to
   /// keep); counts toward unverifiedSeams().
@@ -206,7 +202,6 @@ private:
   void clearWheelInput();
   /// The fed frame moved: the wheel input so far has reached the page.
   void markMoved();
-  [[nodiscard]] bool matchesWheelCadence(int delta) const;
 
   Axis axis_;
   State state_ = State::Streaming;
@@ -223,13 +218,9 @@ private:
       AutoProbeDecision::PauseReason::StillAmbiguous;
   AutoStepCalibration calibration_;
   int notchesPerTick_ = kNotchesPerTick;
-  /// How far one normal tick at notchesPerTick_ moved the page, from the last
-  /// closely matched step that followed exactly one tick.
-  std::optional<int> verifiedTick_;
-  /// Wheel input acknowledged since the last committed frame: normal ticks,
-  /// notches a later frame showed reaching the page, and notches no frame has
-  /// shown moving anything yet.
-  int ticksSinceCommit_ = 0;
+  /// Wheel notches acknowledged since the last committed frame: those a later
+  /// frame showed reaching the page, and those no frame has shown moving
+  /// anything yet.
   int notchesMoved_ = 0;
   int notchesUnseen_ = 0;
   Ack pendingAck_ = Ack::Hold;
