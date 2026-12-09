@@ -214,6 +214,28 @@ bool runLookaheadChecks() {
       return false;
   }
 
+  // A true path with one seam just past the bar pauses; it never promotes an
+  // alias that only the out-of-reach rule accepts (a review fixture: 105/15
+  // read as 105/159, adding 144 rows).
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{105, 1.1279}}, false, 240),
+        literalSet({{15, 1.6184}, {159, 1.6292}}, false, 240),
+        literalSet({{120, 2.0676}}, false, 240), true, 7);
+    if (resolution.tag != Tag::Unresolved || !resolution.path ||
+        resolution.path->firstDelta != 105 || resolution.path->secondDelta != 15)
+      return false;
+  }
+  // Nor does a commit-grade alias win over a better path that lost a seam.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{54, 0.1}, {126, 1.9}}, false, 240),
+        literalSet({{18, 0.1}, {90, 1.9}}, false, 240),
+        literalSet({{72, 2.1}, {216, 1.9}}, false, 240), true);
+    if (resolution.tag != Tag::Unresolved)
+      return false;
+  }
+
   // A probe that stood still ends the capture only at a seam that matches
   // closely: a lone poor candidate is neither a unique basin nor a physically
   // bounded one, so the end pauses instead of committing it.

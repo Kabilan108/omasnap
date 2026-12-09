@@ -1284,6 +1284,12 @@ resolveForwardCandidateSets(const ForwardCandidateSet &first,
   std::vector<ForwardMatchPath> paths =
       consistentForwardPaths(gradedFirst, gradedSecond, gradedCumulative);
   std::stable_sort(paths.begin(), paths.end(), forwardPathLess);
+  // Grading may only withhold a commit, never hand it to a worse path: when
+  // the best consistent path lost a seam to grading, the capture pauses.
+  if (!anyPaths.empty() &&
+      (paths.empty() ||
+       errorLess(anyPaths.front().totalError, paths.front().totalError)))
+    return resolution;
   if (paths.empty()) {
     if (allowPhysicalPrior) {
       if (const std::optional<ForwardMatchPath> path = bestUnverifiableAutoPath(
