@@ -169,6 +169,9 @@ a later session. The injection thread checks cancellation during its initial
 settle, before parking the pointer. Start and Continue act on the press, so
 setup waits for that button's release: a pointer parked while it is down stays
 focused on the overlay (see [platform-scope.md](platform-scope.md)).
+Continue after a pause hands the injector the notches the page moved past the
+last committed frame; the injection thread scrolls them back right after
+parking, before it publishes cycle 1.
 
 Backend setup and injection still need live Niri verification when changed:
 offscreen tests cover responsiveness, cancellation, stale completions and panel

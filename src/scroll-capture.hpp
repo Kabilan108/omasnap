@@ -220,6 +220,10 @@ private:
   /// An auto start chosen while a button was down (the press on Auto or
   /// Continue), holding its `continuing`: it runs on that button's release.
   std::optional<bool> injectorAwaitingRelease_;
+  /// Wheel notches the page sits past the last committed frame, for the next
+  /// Continue's injector to scroll back before its first frame. Kept until an
+  /// injector has started with them.
+  int autoRewindNotches_ = 0;
 
   std::unique_ptr<Worker> worker_;
   QFuture<void> workerFuture_;
