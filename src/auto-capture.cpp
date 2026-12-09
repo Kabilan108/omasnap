@@ -18,11 +18,6 @@ constexpr int kCalibrationWindow = 5;
 constexpr int kCalibrationMinSamples = 3;
 constexpr int kCalibrationMinJitter = 4;
 constexpr int kCalibrationJitterPercent = 5;
-/// A scroll offset reaches the screen snapped to a whole pixel, so a measured
-/// step is within this of what the wheel did. A check of k ticks against one
-/// measured tick allows it k times for the extrapolation and once more for
-/// the step checked.
-constexpr int kTickDriftPixels = 1;
 
 bool imageIsUniform(const QImage &image) {
   if (image.isNull())
@@ -165,7 +160,6 @@ void AutoCapture::setNotchesPerTick(int notches) {
     return;
   notchesPerTick_ = clamped;
   calibration_ = {};
-  verifiedTick_.reset();
 }
 
 AutoCapture::Outcome AutoCapture::outcome(Event event, Ack ack) const {
@@ -178,7 +172,6 @@ AutoCapture::Outcome AutoCapture::outcome(Event event, Ack ack) const {
 void AutoCapture::countAcknowledged() {
   switch (pendingAck_) {
   case Ack::Normal:
-    ++ticksSinceCommit_;
     notchesUnseen_ += notchesPerTick_;
     break;
   case Ack::Probe:
@@ -191,7 +184,6 @@ void AutoCapture::countAcknowledged() {
 }
 
 void AutoCapture::clearWheelInput() {
-  ticksSinceCommit_ = 0;
   notchesMoved_ = 0;
   notchesUnseen_ = 0;
 }
@@ -199,18 +191,6 @@ void AutoCapture::clearWheelInput() {
 void AutoCapture::markMoved() {
   notchesMoved_ += notchesUnseen_;
   notchesUnseen_ = 0;
-}
-
-bool AutoCapture::matchesWheelCadence(int delta) const {
-  // Every tick since the commit counts, since a tick the page missed lands
-  // with the next one. A shorter step (the end of the page, a tick swallowed
-  // for good) stops the capture: a visible stop is acceptable, an alias
-  // committed in its place is not.
-  if (!verifiedTick_ || ticksSinceCommit_ < 1)
-    return false;
-  const int expected = ticksSinceCommit_ * *verifiedTick_;
-  const int tolerance = (ticksSinceCommit_ + 1) * kTickDriftPixels;
-  return std::abs(delta - expected) <= tolerance;
 }
 
 AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
@@ -361,10 +341,12 @@ AutoCapture::Outcome AutoCapture::consume(const QImage &input) {
   switch (estimate.motion.kind) {
   case MotionKind::Forward:
     // Confidence alone cannot clear a poor match: when the real step is out
-    // of the matcher's reach (a missed tick, a sticky header, a short region)
-    // the best match within reach is an alias that can still stand out.
-    if (estimate.error > kMaxAmbiguousError &&
-        !matchesWheelCadence(estimate.motion.delta)) {
+    // of the matcher's reach (a missed tick, a sticky header, a short region,
+    // a notch that travels farther than the last) the best match within reach
+    // is an alias that can still stand out, even at a tick's length. Nothing
+    // in one pair tells it from a page that changed as it moved (an
+    // animation), so both stop the capture.
+    if (estimate.error > kMaxAmbiguousError) {
       state_ = State::Paused;
       pausedReason_ = AutoProbeDecision::PauseReason::StillAmbiguous;
       pausedBestEffort_ =
@@ -399,8 +381,6 @@ AutoCapture::Outcome AutoCapture::consume(const QImage &input) {
     ++kept_;
     lastGray_ = gray;
     calibration_.recordVerifiedNormalStep(estimate.motion.delta);
-    if (ticksSinceCommit_ == 1 && estimate.error <= kMaxAmbiguousError)
-      verifiedTick_ = estimate.motion.delta;
     consecutiveNoScroll_ = 0;
     clearWheelInput();
     result = outcome(Event::Appended, Ack::Normal);

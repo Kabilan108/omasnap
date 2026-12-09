@@ -1147,10 +1147,9 @@ bool runStreamingAliasChecks() {
 }
 
 /// An animated block that scrolls with the page keeps its steps from
-/// matching closely, yet they are the steps the wheel made: a step as long as
-/// a measured tick, or as two after a missed one, is committed. A poorly
-/// matched step of any other length, or one before any tick has been
-/// measured, stops the capture with the step kept as the best effort.
+/// matching closely. One pair cannot tell that from an alias past the
+/// matcher's reach, even one a tick long, so the capture stops there with the
+/// step kept as the best effort.
 bool runAnimatedBlockChecks() {
   constexpr int kRegion = 400;
   constexpr int kTick = 120;
@@ -1180,50 +1179,22 @@ bool runAnimatedBlockChecks() {
     std::fprintf(stderr, "animated block: %s\n", what);
     return false;
   };
-  const auto poorStep = [](const AutoCapture::Outcome &out, AutoCapture::Event event,
-                           int delta) {
-    return out.event == event && out.estimate.motion.delta == delta &&
-           out.estimate.error > kMaxAmbiguousError;
-  };
-  const auto measured = [&](AutoCapture &session) {
-    for (const int top : {0, kTick, 2 * kTick}) {
-      const AutoCapture::Event event = session.feed(window(top, 0)).event;
-      if (event != AutoCapture::Event::Seeded && event != AutoCapture::Event::Appended)
-        return false;
-    }
-    return true;
-  };
 
-  AutoCapture onCadence(Axis::Vertical);
-  if (!measured(onCadence) ||
-      !poorStep(onCadence.feed(window(3 * kTick, 3)), AutoCapture::Event::Appended,
-                kTick))
-    return fail("a poorly matched step one tick long was not committed");
-
-  AutoCapture missed(Axis::Vertical);
-  if (!measured(missed) ||
-      missed.feed(window(2 * kTick, 0)).event != AutoCapture::Event::StillOnce ||
-      !poorStep(missed.feed(window(4 * kTick, 4)), AutoCapture::Event::Appended,
-                2 * kTick))
-    return fail("a poorly matched step two ticks long after a missed tick was "
-                "not committed");
-
-  AutoCapture offCadence(Axis::Vertical);
-  if (!measured(offCadence) ||
-      !poorStep(offCadence.feed(window(2 * kTick + 180, 3)),
-                AutoCapture::Event::Paused, 180))
-    return fail("a poorly matched step no tick accounts for was committed");
-  offCadence.abandonPause();
-  if (offCadence.resumeFromEnd() != kNotchesPerTick)
-    return fail("Continue does not scroll back the tick past the last "
-                "committed frame");
-
-  AutoCapture unmeasured(Axis::Vertical);
-  if (unmeasured.feed(window(2 * kTick, 0)).event != AutoCapture::Event::Seeded ||
-      !poorStep(unmeasured.feed(window(3 * kTick, 1)), AutoCapture::Event::Paused,
-                kTick))
-    return fail("a poorly matched step before any tick was measured was "
-                "committed");
+  AutoCapture session(Axis::Vertical);
+  for (const int top : {0, kTick, 2 * kTick}) {
+    const AutoCapture::Event event = session.feed(window(top, 0)).event;
+    if (event != AutoCapture::Event::Seeded && event != AutoCapture::Event::Appended)
+      return fail("the still page did not stream");
+  }
+  const AutoCapture::Outcome out = session.feed(window(3 * kTick, 3));
+  if (out.event != AutoCapture::Event::Paused || !out.hasBestEffort ||
+      out.estimate.motion.delta != kTick ||
+      out.estimate.error <= kMaxAmbiguousError || session.keptFrames() != 3)
+    return fail("a poorly matched step a tick long was committed");
+  const AutoCapture::Outcome kept = session.continueAnyway();
+  if (kept.event != AutoCapture::Event::Committed || kept.firstDelta != kTick ||
+      session.keptFrames() != 4 || session.unverifiedSeams() != 1)
+    return fail("Continue anyway did not keep the paused step");
   return true;
 }
 } // namespace
