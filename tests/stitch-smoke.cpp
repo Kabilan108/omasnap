@@ -1074,8 +1074,7 @@ bool runMissedTickChecks() {
   return true;
 }
 
-/// A step that matches only poorly is committed in streaming only when the
-/// ticks since the last committed frame account for it. In a 300 px region a
+/// A step that matches only poorly pauses streaming. In a 300 px region a
 /// tick of 100 px is already a third of it, and a missed tick doubles the
 /// next step past what the matcher can align on this page: it finds a
 /// one-tick alias that stands out, which must stop the capture rather than

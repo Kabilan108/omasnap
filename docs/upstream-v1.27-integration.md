@@ -95,15 +95,16 @@ the release candidate, whose changes since the first are confined to scroll capt
 
 - Auto scroll of the README in a native viewer to its end, with a quick and a held
   click: 5 notches per tick, every visible line once and in order, including the
-  passages the recheck had spliced. The two stitches match pixel for pixel.
+  passages the recheck had spliced. The two stitches' text columns match pixel for
+  pixel; only the scrollbar differs.
 - Auto scroll of 400 near-identical numbered lines with the scrollbar in the region:
   lines 1 to 400 once each, in order (fork #6).
 - An animated block scrolling with the page: the capture paused with "lost
   alignment", Continue scrolled back five notches and paused again, and Done
   stitched only the verified frames. Scrolling past the block by hand and pressing
   Continue stopped without appending.
-- A fixed 150 px header above the page: the header appears once and the rest matches
-  the plain README stitch.
+- A fixed 150 px header above the page: the header appears once, and below it the
+  text columns match the plain README stitch.
 - A page already at its end, still and with a blinking caret: End reached after two
   probes with nothing appended.
 - Cancel while stitching returned to region selection.
