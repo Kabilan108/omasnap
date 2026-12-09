@@ -34,7 +34,7 @@
         in
         pkgs.stdenv.mkDerivation {
           pname = "omasnap";
-          version = "2026.11.24";
+          version = "2026.12.09";
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [

@@ -2,6 +2,7 @@
 
 A native Wayland screenshot and annotation overlay for Niri. This is a Niri fork of
 [tobi/omasnap](https://github.com/tobi/omasnap); the integration records
+[docs/upstream-v1.27-integration.md](docs/upstream-v1.27-integration.md),
 [docs/upstream-v1.26-integration.md](docs/upstream-v1.26-integration.md),
 [docs/upstream-v1.25-integration.md](docs/upstream-v1.25-integration.md) and
 [docs/upstream-v1.21-integration.md](docs/upstream-v1.21-integration.md) say what it
