@@ -507,11 +507,13 @@ constexpr QRgb kNumberedInk = 0xffdcdcdc;
 
 /// Lines whose text is identical and that differ only in a narrow column of
 /// line-number bits at the left edge, inside the margin the sampled matcher
-/// skips (fork issue #6).
-QImage numberedLinesDocument(int lines) {
+/// skips (fork issue #6). From line number `indentFrom` on, if given, the
+/// text sits one character further right, as a third digit pushes it.
+QImage numberedLinesDocument(int lines, int indentFrom = 0) {
   QImage doc(kNumberedWidth, lines * kNumberedPitch, QImage::Format_RGB32);
   doc.fill(0xff202020);
   for (int line = 0; line < lines; ++line) {
+    const int indent = indentFrom > 0 && line + 1 >= indentFrom ? 12 : 0;
     for (int glyphRow = 4; glyphRow < 14; ++glyphRow) {
       QRgb *row = reinterpret_cast<QRgb *>(
           doc.scanLine(line * kNumberedPitch + glyphRow));
@@ -521,7 +523,7 @@ QImage numberedLinesDocument(int lines) {
                       kNumberedInk);
       for (int x = 48; x < 368; ++x)
         if ((x / 4 + glyphRow) % 3 != 0)
-          row[x] = kNumberedInk;
+          row[x + indent] = kNumberedInk;
     }
   }
   return doc;
@@ -609,6 +611,56 @@ bool runNumberedLinesChecks() {
   QString error;
   const QImage stitched = session.finish(error);
   if (stitched.convertToFormat(QImage::Format_RGBA8888) !=
+      doc.convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch is not every line once, in order");
+  return true;
+}
+
+/// Where a third digit pushes the text right, a frame that shows both kinds
+/// of line looks unchanged at its ends, so the samples leave those ends out.
+/// That can put the scroll beyond the samples' reach and leave an alias a
+/// line short standing out (the 400-line recheck read 600 px as 550). The
+/// exact translation reads the scroll, and automatic capture across the
+/// change stitches every line once.
+bool runIndentedLinesChecks() {
+  const QImage doc = numberedLinesDocument(200, 100);
+  const auto window = [&](int top) {
+    return doc.copy(0, top, kNumberedWidth, kNumberedViewport)
+        .convertToFormat(QImage::Format_RGBA8888);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "indented lines: %s\n", what);
+    return false;
+  };
+  const MotionEstimate est =
+      classifyMotion(downsampleToGray(window(1760), Axis::Vertical),
+                     downsampleToGray(window(1880), Axis::Vertical), Axis::Vertical);
+  if (est.motion.kind != MotionKind::Forward || est.motion.delta != 120)
+    return fail("a scroll across the indent was not read by the scrolled distance");
+  const MotionEstimate across = classifyMotion(
+      downsampleToGray(sideways(window(1760)), Axis::Horizontal),
+      downsampleToGray(sideways(window(1880)), Axis::Horizontal), Axis::Horizontal);
+  if (across.motion.kind != MotionKind::Forward || across.motion.delta != 120)
+    return fail("a sideways scroll across the indent was not read by the scrolled "
+                "distance");
+
+  AutoCapture session(Axis::Vertical);
+  if (session.feed(window(0)).event != AutoCapture::Event::Seeded)
+    return fail("the first frame did not seed");
+  const int bottom = doc.height() - kNumberedViewport;
+  int top = 0;
+  for (int next = 80; top < bottom; next = std::min(bottom, next + 120)) {
+    const AutoCapture::Outcome out = session.feed(window(next));
+    if (out.event != AutoCapture::Event::Appended ||
+        out.estimate.motion.delta != next - top)
+      return fail("a step was not appended by the scrolled distance");
+    top = next;
+  }
+  if (session.feed(window(bottom)).event != AutoCapture::Event::StillOnce ||
+      session.feed(window(bottom)).event != AutoCapture::Event::ReachedEnd)
+    return fail("the end of the page was not confirmed");
+  QString error;
+  if (session.finish(error).convertToFormat(QImage::Format_RGBA8888) !=
       doc.convertToFormat(QImage::Format_RGBA8888))
     return fail("the stitch is not every line once, in order");
   return true;
@@ -1127,6 +1179,8 @@ bool runStitchChecks() {
   if (!runAutoCaptureChecks())
     return false;
   if (!runNumberedLinesChecks())
+    return false;
+  if (!runIndentedLinesChecks())
     return false;
   if (!runEdgeStripChecks())
     return false;

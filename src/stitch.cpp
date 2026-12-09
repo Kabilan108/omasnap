@@ -431,11 +431,12 @@ MotionEstimate classifyWithBound(const GrayView &prev, const GrayView &cur,
   // The samples skip the frame's outer twelfths and stride across the rest,
   // so lines that differ only in a narrow column (line numbers beside
   // repeated text) look unmoved to them, or aligned equally well at every
-  // multiple of the line height. Before either verdict stands, frames that
-  // differ at all are checked for an exact translation.
-  const bool undecided = sampled.motion.kind == MotionKind::Stationary ||
-                         sampled.motion.kind == MotionKind::Ambiguous;
-  if (!undecided || prev.pixels == cur.pixels)
+  // multiple of the line height. Leaving out the lines that look unmoved at
+  // the ends can also put the scroll beyond the samples' reach, so that a
+  // shift the page did not make stands out. Frames that differ at all are
+  // checked for an exact translation, which stands over any verdict of the
+  // samples.
+  if (prev.pixels == cur.pixels)
     return sampled;
   return exactTranslation(prev, cur, axis, maxSourceDelta).value_or(sampled);
 }
