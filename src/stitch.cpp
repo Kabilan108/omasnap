@@ -431,11 +431,12 @@ MotionEstimate classifyWithBound(const GrayView &prev, const GrayView &cur,
   // The samples skip the frame's outer twelfths and stride across the rest,
   // so lines that differ only in a narrow column (line numbers beside
   // repeated text) look unmoved to them, or aligned equally well at every
-  // multiple of the line height. Before either verdict stands, frames that
-  // differ at all are checked for an exact translation.
-  const bool undecided = sampled.motion.kind == MotionKind::Stationary ||
-                         sampled.motion.kind == MotionKind::Ambiguous;
-  if (!undecided || prev.pixels == cur.pixels)
+  // multiple of the line height. Leaving out the lines that look unmoved at
+  // the ends can also put the scroll beyond the samples' reach, so that a
+  // shift the page did not make stands out. Frames that differ at all are
+  // checked for an exact translation, which stands over any verdict of the
+  // samples.
+  if (prev.pixels == cur.pixels)
     return sampled;
   return exactTranslation(prev, cur, axis, maxSourceDelta).value_or(sampled);
 }
@@ -1011,8 +1012,12 @@ bool forwardPathLess(const ForwardMatchPath &a, const ForwardMatchPath &b) {
   return a.secondDelta < b.secondDelta;
 }
 
-bool matcherGradeCandidate(const ForwardMatchCandidate &candidate) {
-  return std::isfinite(candidate.error) && candidate.error <= kMaxMatchError;
+/// A seam the lookahead may commit matches as closely as an Ambiguous pair
+/// must. The lookahead chooses among repeated alignments; it never rescues a
+/// poor one, which the normal path accepts only when it stands out from every
+/// other alignment, as a pair sent to the lookahead did not.
+bool commitGradeCandidate(const ForwardMatchCandidate &candidate) {
+  return std::isfinite(candidate.error) && candidate.error <= kMaxAmbiguousError;
 }
 
 /// The automatic worker uses `expectedNotches` wheel notches followed by a
@@ -1064,26 +1069,25 @@ consistentForwardPaths(const ForwardCandidateSet &first,
   return paths;
 }
 
-ForwardCandidateSet matcherGradeSet(const ForwardCandidateSet &set) {
+ForwardCandidateSet commitGradeSet(const ForwardCandidateSet &set) {
   ForwardCandidateSet graded;
   graded.truncated = set.truncated;
   graded.searchMaxDelta = set.searchMaxDelta;
   for (const ForwardMatchCandidate &candidate : set.candidates)
-    if (matcherGradeCandidate(candidate))
+    if (commitGradeCandidate(candidate))
       graded.candidates.push_back(candidate);
   return graded;
 }
 
-/// Cumulatively consistent path for known-forward automatic capture; each
-/// candidate is error-filtered individually so a very good pair cannot mask
-/// a poor seam in the summed score.
+/// Cumulatively consistent path of commit-grade seams for known-forward
+/// automatic capture, chosen by the cadence prior.
 std::optional<ForwardMatchPath>
-bestMatcherGradeAutoPath(const ForwardCandidateSet &first,
-                         const ForwardCandidateSet &second,
-                         const ForwardCandidateSet &cumulative,
-                         int expectedNotches) {
-  std::vector<ForwardMatchPath> paths = consistentForwardPaths(
-      matcherGradeSet(first), matcherGradeSet(second), matcherGradeSet(cumulative));
+bestPeriodicAutoPath(const ForwardCandidateSet &first,
+                     const ForwardCandidateSet &second,
+                     const ForwardCandidateSet &cumulative,
+                     int expectedNotches) {
+  std::vector<ForwardMatchPath> paths =
+      consistentForwardPaths(first, second, cumulative);
   if (paths.empty())
     return std::nullopt;
   std::stable_sort(paths.begin(), paths.end(),
@@ -1106,11 +1110,7 @@ bestUnverifiableAutoPath(const ForwardCandidateSet &first,
     return std::nullopt;
   std::vector<ForwardMatchPath> paths;
   for (const ForwardMatchCandidate &a : first.candidates) {
-    if (!matcherGradeCandidate(a))
-      continue;
     for (const ForwardMatchCandidate &b : second.candidates) {
-      if (!matcherGradeCandidate(b))
-        continue;
       const long sum = static_cast<long>(a.delta) + b.delta;
       if (sum <= *cumulative.searchMaxDelta)
         continue;
@@ -1268,48 +1268,48 @@ resolveForwardCandidateSets(const ForwardCandidateSet &first,
                             const ForwardCandidateSet &second,
                             const ForwardCandidateSet &cumulative,
                             bool allowPhysicalPrior, int expectedNotches) {
-  std::vector<ForwardMatchPath> paths =
+  // Only an explicit "continue anyway" may use this best effort, so it comes
+  // from every candidate; a commit comes from commit-grade seams alone.
+  std::vector<ForwardMatchPath> anyPaths =
       consistentForwardPaths(first, second, cumulative);
-  std::stable_sort(paths.begin(), paths.end(), forwardPathLess);
-  const std::optional<ForwardMatchPath> bestConsistent =
-      paths.empty() ? std::nullopt : std::optional(paths.front());
-  std::optional<ForwardMatchPath> fallback = bestConsistent;
-  if (!fallback)
-    fallback = bestIndependentPath(first, second);
-
+  std::stable_sort(anyPaths.begin(), anyPaths.end(), forwardPathLess);
   ForwardLookaheadResolution resolution;
-  if (!bestConsistent) {
+  resolution.tag = ForwardLookaheadResolution::Tag::Unresolved;
+  resolution.path = anyPaths.empty() ? bestIndependentPath(first, second)
+                                     : std::optional(anyPaths.front());
+
+  const ForwardCandidateSet gradedFirst = commitGradeSet(first);
+  const ForwardCandidateSet gradedSecond = commitGradeSet(second);
+  const ForwardCandidateSet gradedCumulative = commitGradeSet(cumulative);
+  std::vector<ForwardMatchPath> paths =
+      consistentForwardPaths(gradedFirst, gradedSecond, gradedCumulative);
+  std::stable_sort(paths.begin(), paths.end(), forwardPathLess);
+  if (paths.empty()) {
     if (allowPhysicalPrior) {
-      if (std::optional<ForwardMatchPath> path = bestUnverifiableAutoPath(
-              first, second, cumulative, expectedNotches)) {
+      if (const std::optional<ForwardMatchPath> path = bestUnverifiableAutoPath(
+              gradedFirst, gradedSecond, gradedCumulative, expectedNotches)) {
         resolution.tag = ForwardLookaheadResolution::Tag::LowErrorPeriodic;
         resolution.path = path;
-        return resolution;
       }
     }
-    resolution.tag = ForwardLookaheadResolution::Tag::Unresolved;
-    resolution.path = fallback;
     return resolution;
   }
 
   const bool unique =
       paths.size() < 2 ||
-      errorsAreDistinct(bestConsistent->totalError, paths[1].totalError);
+      errorsAreDistinct(paths.front().totalError, paths[1].totalError);
   if (unique && !first.truncated && !second.truncated && !cumulative.truncated) {
     resolution.tag = ForwardLookaheadResolution::Tag::Resolved;
-    resolution.path = bestConsistent;
+    resolution.path = paths.front();
     return resolution;
   }
   if (allowPhysicalPrior) {
-    if (std::optional<ForwardMatchPath> path = bestMatcherGradeAutoPath(
-            first, second, cumulative, expectedNotches)) {
+    if (const std::optional<ForwardMatchPath> path = bestPeriodicAutoPath(
+            gradedFirst, gradedSecond, gradedCumulative, expectedNotches)) {
       resolution.tag = ForwardLookaheadResolution::Tag::LowErrorPeriodic;
       resolution.path = path;
-      return resolution;
     }
   }
-  resolution.tag = ForwardLookaheadResolution::Tag::Unresolved;
-  resolution.path = bestConsistent;
   return resolution;
 }
 
@@ -1325,6 +1325,8 @@ ForwardLookahead::uniqueCandidateAtMost(int maxSourceDelta) const {
       return std::nullopt;
     match = candidate;
   }
+  if (match && !commitGradeCandidate(*match))
+    return std::nullopt;
   return match;
 }
 
@@ -1353,10 +1355,11 @@ ForwardLookahead::resolveWithPhysicalPrior(const GrayView &lookahead,
     ForwardLookaheadResolution resolution;
     resolution.tag = ForwardLookaheadResolution::Tag::StationaryProbe;
     StationaryProbeFirstMatch firstMatch;
+    const ForwardCandidateSet graded = commitGradeSet(first_);
     const std::optional<ForwardMatchCandidate> best =
-        first_.candidates.empty() ? std::nullopt
-                                  : std::optional(first_.candidates.front());
-    if (!first_.truncated && first_.candidates.size() == 1) {
+        graded.candidates.empty() ? std::nullopt
+                                  : std::optional(graded.candidates.front());
+    if (best && !first_.truncated && first_.candidates.size() == 1) {
       firstMatch.tag = StationaryProbeFirstMatch::Tag::Unique;
       firstMatch.candidate = best;
     } else {

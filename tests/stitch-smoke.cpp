@@ -172,14 +172,68 @@ bool runLookaheadChecks() {
         !(*resolution.path == ForwardMatchPath{54, 18, 0.0}))
       return false;
   }
-  // Non-canonical cadence with matcher-grade errors is still accepted.
+  // A seam just past the error an Ambiguous pair may have poisons every path
+  // too: the lookahead chooses among close matches, never a poor one.
+  {
+    const double weak = kMaxAmbiguousError + 0.01;
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{54, 0.0}, {126, 0.0}}, false, 240),
+        literalSet({{18, weak}, {90, weak}}, false, 240),
+        literalSet({{72, 0.0}, {144, 0.0}, {216, 0.0}}, false, 240), true);
+    if (resolution.tag != Tag::Unresolved || !resolution.path)
+      return false;
+  }
+  // Non-canonical cadence with close matches is still accepted.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{420, 0.5}, {700, 0.525}}, true, 1200),
+        literalSet({{360, 0.625}, {640, 0.6625}}, false, 1200),
+        literalSet({{780, 0.75}, {1060, 0.8125}}, false, 1200), true);
+    if (resolution.tag != Tag::LowErrorPeriodic || !resolution.path ||
+        !(*resolution.path == ForwardMatchPath{420, 360, 1.875}))
+      return false;
+  }
+  // The same seams matched only as poorly as a random line of prose (the
+  // README recheck's 825 px seam had error 7.8) are kept as best effort and
+  // never committed.
   {
     const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
         literalSet({{420, 4.0}, {700, 4.2}}, true, 1200),
         literalSet({{360, 5.0}, {640, 5.3}}, false, 1200),
         literalSet({{780, 6.0}, {1060, 6.5}}, false, 1200), true);
-    if (resolution.tag != Tag::LowErrorPeriodic ||
+    if (resolution.tag != Tag::Unresolved || !resolution.path ||
         !(*resolution.path == ForwardMatchPath{420, 360, 15.0}))
+      return false;
+  }
+  // Nor is one whose sum the cumulative search cannot reach.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{825, 7.8}}, false, 891), literalSet({{75, 0.0}}, false, 891),
+        literalSet({{671, 8.1}}, false, 891), true);
+    if (resolution.tag != Tag::Unresolved)
+      return false;
+  }
+
+  // A probe that stood still ends the capture only at a seam that matches
+  // closely: a lone poor candidate is neither a unique basin nor a physically
+  // bounded one, so the end pauses instead of committing it.
+  {
+    const GrayView frame = uniqueDocumentGray(0);
+    ForwardCandidateSet first;
+    first.candidates = {{60, 8.0}};
+    first.searchMaxDelta = 240;
+    const ForwardLookahead pending(frame, frame, Axis::Vertical, first,
+                                   {{MotionKind::Unmatchable, 0}, 8.0, 1.0});
+    if (pending.uniqueCandidateAtMost(100))
+      return false;
+    const ForwardLookaheadResolution resolution = pending.resolveAuto(frame);
+    if (resolution.tag != Tag::StationaryProbe || !resolution.firstMatch ||
+        resolution.firstMatch->tag != StationaryProbeFirstMatch::Tag::Ambiguous ||
+        resolution.firstMatch->candidate)
+      return false;
+    const AutoProbeDecision decision = autoProbeDecision(resolution, 1, std::nullopt);
+    if (decision.kind != AutoProbeDecision::Kind::Pause ||
+        decision.pauseReason != AutoProbeDecision::PauseReason::Stationary)
       return false;
   }
 
@@ -507,11 +561,13 @@ constexpr QRgb kNumberedInk = 0xffdcdcdc;
 
 /// Lines whose text is identical and that differ only in a narrow column of
 /// line-number bits at the left edge, inside the margin the sampled matcher
-/// skips (fork issue #6).
-QImage numberedLinesDocument(int lines) {
+/// skips (fork issue #6). From line number `indentFrom` on, if given, the
+/// text sits one character further right, as a third digit pushes it.
+QImage numberedLinesDocument(int lines, int indentFrom = 0) {
   QImage doc(kNumberedWidth, lines * kNumberedPitch, QImage::Format_RGB32);
   doc.fill(0xff202020);
   for (int line = 0; line < lines; ++line) {
+    const int indent = indentFrom > 0 && line + 1 >= indentFrom ? 12 : 0;
     for (int glyphRow = 4; glyphRow < 14; ++glyphRow) {
       QRgb *row = reinterpret_cast<QRgb *>(
           doc.scanLine(line * kNumberedPitch + glyphRow));
@@ -521,7 +577,7 @@ QImage numberedLinesDocument(int lines) {
                       kNumberedInk);
       for (int x = 48; x < 368; ++x)
         if ((x / 4 + glyphRow) % 3 != 0)
-          row[x] = kNumberedInk;
+          row[x + indent] = kNumberedInk;
     }
   }
   return doc;
@@ -609,6 +665,56 @@ bool runNumberedLinesChecks() {
   QString error;
   const QImage stitched = session.finish(error);
   if (stitched.convertToFormat(QImage::Format_RGBA8888) !=
+      doc.convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch is not every line once, in order");
+  return true;
+}
+
+/// Where a third digit pushes the text right, a frame that shows both kinds
+/// of line looks unchanged at its ends, so the samples leave those ends out.
+/// That can put the scroll beyond the samples' reach and leave an alias a
+/// line short standing out (the 400-line recheck read 600 px as 550). The
+/// exact translation reads the scroll, and automatic capture across the
+/// change stitches every line once.
+bool runIndentedLinesChecks() {
+  const QImage doc = numberedLinesDocument(200, 100);
+  const auto window = [&](int top) {
+    return doc.copy(0, top, kNumberedWidth, kNumberedViewport)
+        .convertToFormat(QImage::Format_RGBA8888);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "indented lines: %s\n", what);
+    return false;
+  };
+  const MotionEstimate est =
+      classifyMotion(downsampleToGray(window(1760), Axis::Vertical),
+                     downsampleToGray(window(1880), Axis::Vertical), Axis::Vertical);
+  if (est.motion.kind != MotionKind::Forward || est.motion.delta != 120)
+    return fail("a scroll across the indent was not read by the scrolled distance");
+  const MotionEstimate across = classifyMotion(
+      downsampleToGray(sideways(window(1760)), Axis::Horizontal),
+      downsampleToGray(sideways(window(1880)), Axis::Horizontal), Axis::Horizontal);
+  if (across.motion.kind != MotionKind::Forward || across.motion.delta != 120)
+    return fail("a sideways scroll across the indent was not read by the scrolled "
+                "distance");
+
+  AutoCapture session(Axis::Vertical);
+  if (session.feed(window(0)).event != AutoCapture::Event::Seeded)
+    return fail("the first frame did not seed");
+  const int bottom = doc.height() - kNumberedViewport;
+  int top = 0;
+  for (int next = 80; top < bottom; next = std::min(bottom, next + 120)) {
+    const AutoCapture::Outcome out = session.feed(window(next));
+    if (out.event != AutoCapture::Event::Appended ||
+        out.estimate.motion.delta != next - top)
+      return fail("a step was not appended by the scrolled distance");
+    top = next;
+  }
+  if (session.feed(window(bottom)).event != AutoCapture::Event::StillOnce ||
+      session.feed(window(bottom)).event != AutoCapture::Event::ReachedEnd)
+    return fail("the end of the page was not confirmed");
+  QString error;
+  if (session.finish(error).convertToFormat(QImage::Format_RGBA8888) !=
       doc.convertToFormat(QImage::Format_RGBA8888))
     return fail("the stitch is not every line once, in order");
   return true;
@@ -831,6 +937,112 @@ bool runRepeatedLinesChecks() {
       session.feed(besidePane(300 + 2 * kNumberedPitch)).event !=
           AutoCapture::Event::ReachedEnd)
     return fail("a pane scrolling beside a still page kept capture from ending");
+  return true;
+}
+
+constexpr int kProseWidth = 640;
+constexpr int kProsePitch = 25;
+
+/// Paragraphs of monospace text in a dark theme, as a viewer shows a README:
+/// lines mostly unlike each other, yet text shifted by a wrong distance still
+/// matches about as well as the README recheck's spliced seams did.
+QImage proseDocument(int lines, std::uint32_t seed) {
+  QImage doc(kProseWidth, lines * kProsePitch, QImage::Format_RGB32);
+  doc.fill(0xff202024);
+  std::uint32_t state = seed * 2654435761u + 1;
+  const auto next = [&state] {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  int paragraphLeft = 0;
+  for (int line = 0; line < lines; ++line) {
+    if (paragraphLeft == 0) {
+      paragraphLeft = 2 + static_cast<int>(next() % 6);
+      continue;
+    }
+    --paragraphLeft;
+    const int chars = 12 + static_cast<int>(next() % 50);
+    for (int c = 0; c < chars; ++c) {
+      if (next() % 6 == 0)
+        continue;
+      const std::uint32_t glyph = next();
+      for (int glyphY = 0; glyphY < 14; ++glyphY) {
+        QRgb *row = reinterpret_cast<QRgb *>(
+            doc.scanLine(line * kProsePitch + 6 + glyphY));
+        for (int glyphX = 0; glyphX < 7; ++glyphX)
+          if ((glyph >> ((glyphY / 2) * 4 + glyphX / 2)) & 1 &&
+              (glyphX + glyphY) % 3 != 0)
+            row[4 + c * 10 + glyphX] = 0xffd0d0d0;
+      }
+    }
+  }
+  return doc;
+}
+
+/// A wheel tick the page misses (a late paint, a swallowed event) lands on
+/// top of the next one. At the cadence of the README recheck, 600 px a tick
+/// across a 1336 px region, the doubled step leaves less overlap than the
+/// matcher may use, and the probe that follows must not commit a seam it only
+/// guessed: the capture pauses, or appends what the page really did. At the
+/// fitted cadence the doubled step still overlaps and is appended exactly.
+bool runMissedTickChecks() {
+  constexpr int kRegion = 1336;
+  constexpr int kNotch = 75;
+  const auto fail = [](const char *what, std::uint32_t page) {
+    std::fprintf(stderr, "missed tick (page %u): %s\n", page, what);
+    return false;
+  };
+  const auto capture = [&](std::uint32_t page, int step, bool mustAppend) {
+    const QImage doc = proseDocument(160, page);
+    const auto window = [&](int top) {
+      return doc.copy(0, top, kProseWidth, kRegion)
+          .convertToFormat(QImage::Format_RGBA8888);
+    };
+    AutoCapture session(Axis::Vertical);
+    const int missed = kNotch + 2 * step;
+    const int last = missed + 2 * step + kNotch;
+    for (const int top : {0, kNotch, kNotch + step, missed, missed, missed + 2 * step,
+                          last}) {
+      const AutoCapture::Event event = session.feed(window(top)).event;
+      if (event == AutoCapture::Event::Paused || event == AutoCapture::Event::Halted) {
+        if (mustAppend)
+          return fail("the doubled step stopped the capture", page);
+        session.abandonPause();
+        break;
+      }
+    }
+    QString error;
+    const QImage stitched = session.finish(error);
+    if (stitched.isNull() ||
+        stitched.convertToFormat(QImage::Format_RGBA8888) !=
+            doc.copy(0, 0, kProseWidth, stitched.height())
+                .convertToFormat(QImage::Format_RGBA8888))
+      return fail("a band the page did not make was committed", page);
+    if (mustAppend && stitched.height() != last + kRegion)
+      return fail("the doubled step was not appended", page);
+    return true;
+  };
+  for (std::uint32_t page = 1; page <= 3; ++page) {
+    if (!capture(page, 600, false))
+      return false;
+    if (!capture(page, kNotch * fittedNotchesPerTick(kRegion, kNotch), true))
+      return false;
+  }
+
+  // Whatever one notch moves, two fitted steps stay within the matcher's
+  // reach of a region with no unchanged edges.
+  for (const int extent : {120, 300, 600, 1336, 2160}) {
+    const int reach = extent - std::max(extent / kMinOverlapDen, kMinOverlapPixels);
+    for (const double perNotch : {7.0, 15.0, 33.0, 53.5, 75.0, 79.0, 120.0}) {
+      const int notches = fittedNotchesPerTick(extent, perNotch);
+      if (notches > 1 && 2 * notches * perNotch > reach) {
+        std::fprintf(stderr, "missed tick: %d notches of %.1f px overreach a %d px "
+                             "region when doubled\n",
+                     notches, perNotch, extent);
+        return false;
+      }
+    }
+  }
   return true;
 }
 } // namespace
@@ -1128,9 +1340,13 @@ bool runStitchChecks() {
     return false;
   if (!runNumberedLinesChecks())
     return false;
+  if (!runIndentedLinesChecks())
+    return false;
   if (!runEdgeStripChecks())
     return false;
   if (!runRepeatedLinesChecks())
+    return false;
+  if (!runMissedTickChecks())
     return false;
 
   if (!checkAutoResume())
