@@ -674,6 +674,22 @@ bool runEdgeStripChecks() {
       if (!movedBy(classifyMotion(gray(tooltip), gray(after), Axis::Vertical), step))
         return fail("a scroll as a tooltip left the corner was not read by the "
                     "scrolled distance");
+      // Marks in the scrollbar's track (find-in-page hits, change markers)
+      // stay put while the thumb and the page move.
+      const auto marked = [](QImage frame) {
+        QPainter painter(&frame);
+        for (int mark = 0; mark < 6; ++mark)
+          painter.fillRect(kNumberedWidth - kThumbWidth - 2,
+                           20 + mark * (kNumberedViewport - 40) / 6, kThumbWidth,
+                           3, QColor(0xe0, 0x60, 0x20));
+        painter.end();
+        return frame;
+      };
+      if (!movedBy(classifyMotion(gray(marked(before)), gray(marked(after)),
+                                  Axis::Vertical),
+                   step))
+        return fail("a scroll beside a thumb and still track marks was not read "
+                    "by the scrolled distance");
     }
 
     AutoCapture session(Axis::Vertical);

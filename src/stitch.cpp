@@ -120,9 +120,6 @@ int crossMargin(int crossLen) {
 /// consecutive lines. Page content that tells lines apart, such as line
 /// numbers, changes line after line.
 constexpr int kMaxStripRuns = 2;
-/// The margin at the end of the cross axis may hold two strips at once: a
-/// scrollbar thumb and a tooltip sliding out of the corner beside it.
-constexpr int kMaxEndMarginRuns = 2 * kMaxStripRuns;
 
 // unmatchable() sentinel.
 MotionEstimate unmatchable() {
@@ -305,8 +302,8 @@ bool moreRunsThan(int limit, int first, int count, Differs &&differs) {
 /// distance, so lining it up, or leaving it out of the overlap, can single
 /// out a shift of repeated lines that the page did not make; and a pane that
 /// scrolls beside a still page of repeated lines changes there line after
-/// line, as line numbers would. It may disagree with the shift only where a
-/// thumb and a tooltip would.
+/// line, as line numbers would. Nor does it veto one: marks in a scrollbar's
+/// track and a minimap change there at their own rate.
 ///
 /// Nor may a strip in the start margin (a thumb, a blinking cursor) single
 /// out a shift: every shift that reproduces the middle, and that the start
@@ -382,8 +379,7 @@ std::optional<MotionEstimate> exactTranslation(const GrayView &prev,
   }
   // The shift itself must reproduce the start margin: in a short overlap,
   // line numbers that disagree on every line can be just a line or two.
-  if (!found || disagrees(*found, kStartMargin, 0) ||
-      disagrees(*found, kEndMargin, kMaxEndMarginRuns))
+  if (!found || disagrees(*found, kStartMargin, 0))
     return std::nullopt;
   const int compared = len - std::abs(*found);
   for (int i = lead; i < lead + compared; ++i)
