@@ -550,6 +550,8 @@ bool runAutoCaptureChecks() {
     const QImage stitched = session.finish(error);
     if (stitched.isNull() || stitched.height() != 360 + out.firstDelta)
       return false;
+    if (session.resumeFromEnd() != 0)
+      return false; // the probes after F1 moved nothing
   }
   // (e) An unresolvable probe pauses holding the frames; abandoning keeps only
   // verified content.
@@ -569,6 +571,10 @@ bool runAutoCaptureChecks() {
     const QImage stitched = session.finish(error);
     if (stitched.isNull() || stitched.height() != 360 ||
         session.unverifiedSeams() != 0)
+      return false;
+    // The page stands a tick and the probe past the frame Continue resumes
+    // from.
+    if (session.resumeFromEnd() != kNotchesPerTick + kProbeNotches)
       return false;
   }
   return true;
@@ -1067,6 +1073,159 @@ bool runMissedTickChecks() {
   }
   return true;
 }
+
+/// A step that matches only poorly is committed in streaming only when the
+/// ticks since the last committed frame account for it. In a 300 px region a
+/// tick of 100 px is already a third of it, and a missed tick doubles the
+/// next step past what the matcher can align on this page: it finds a
+/// one-tick alias that stands out, which must stop the capture rather than
+/// drop the 100 px between. Continue then scrolls back to the last committed
+/// frame and carries on from there, and Continue anyway keeps the alias.
+bool runStreamingAliasChecks() {
+  constexpr int kRegion = 300;
+  constexpr int kTick = 100;
+  const QImage doc = proseDocument(400, 2);
+  const auto window = [&](int top) {
+    return doc.copy(0, top, kProseWidth, kRegion)
+        .convertToFormat(QImage::Format_RGBA8888);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "streaming alias: %s\n", what);
+    return false;
+  };
+  const auto pauseAtMissedTick = [&](AutoCapture &session) {
+    session.setNotchesPerTick(1); // the region fits one notch a tick
+    for (const int top : {0, kTick, 2 * kTick, 3 * kTick}) {
+      const AutoCapture::Event event = session.feed(window(top)).event;
+      if (event != AutoCapture::Event::Seeded && event != AutoCapture::Event::Appended)
+        return false;
+    }
+    if (session.feed(window(3 * kTick)).event != AutoCapture::Event::StillOnce)
+      return false;
+    const AutoCapture::Outcome out = session.feed(window(5 * kTick));
+    return out.event == AutoCapture::Event::Paused &&
+           out.ack == AutoCapture::Ack::Hold && out.hasBestEffort &&
+           out.estimate.error > kMaxAmbiguousError &&
+           out.estimate.motion.delta != 2 * kTick && session.keptFrames() == 4;
+  };
+
+  AutoCapture session(Axis::Vertical);
+  if (!pauseAtMissedTick(session))
+    return fail("an out-of-reach step was not paused on");
+  session.abandonPause();
+  // Both ticks since the frame at 300 reached the page.
+  if (session.resumeFromEnd() != 2)
+    return fail("Continue does not scroll back the two notches past the last "
+                "committed frame");
+  if (session.feed(window(3 * kTick)).event != AutoCapture::Event::StillOnce)
+    return fail("the page scrolled back to the last committed frame did not "
+                "match it");
+  for (const int top : {4 * kTick, 5 * kTick, 6 * kTick}) {
+    const AutoCapture::Outcome out = session.feed(window(top));
+    if (out.event != AutoCapture::Event::Appended || out.estimate.motion.delta != kTick)
+      return fail("Continue did not carry on from the last committed frame");
+  }
+  QString error;
+  const QImage stitched = session.finish(error);
+  if (stitched.convertToFormat(QImage::Format_RGBA8888) !=
+      doc.copy(0, 0, kProseWidth, 6 * kTick + kRegion)
+          .convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch across Continue is not every line once, in order");
+
+  AutoCapture anyway(Axis::Vertical);
+  if (!pauseAtMissedTick(anyway))
+    return fail("an out-of-reach step was not paused on");
+  const AutoCapture::Outcome kept = anyway.continueAnyway();
+  if (kept.event != AutoCapture::Event::Committed ||
+      kept.ack != AutoCapture::Ack::Normal || kept.firstDelta == 2 * kTick ||
+      kept.secondDelta != 0 || anyway.keptFrames() != 5 ||
+      anyway.unverifiedSeams() != 1)
+    return fail("Continue anyway did not keep the paused step");
+  if (anyway.feed(window(6 * kTick)).event != AutoCapture::Event::Appended)
+    return fail("capture did not stream on after Continue anyway");
+  return true;
+}
+
+/// An animated block that scrolls with the page keeps its steps from
+/// matching closely, yet they are the steps the wheel made: a step as long as
+/// a measured tick, or as two after a missed one, is committed. A poorly
+/// matched step of any other length, or one before any tick has been
+/// measured, stops the capture with the step kept as the best effort.
+bool runAnimatedBlockChecks() {
+  constexpr int kRegion = 400;
+  constexpr int kTick = 120;
+  constexpr int kBlockTop = 500;
+  const QImage doc = proseDocument(200, 1);
+  // `phase` picks the block's animation frame: the index of the capture
+  // frame once it plays, 0 while it holds still.
+  const auto window = [&](int top, int phase) {
+    QImage frame = doc.copy(0, top, kProseWidth, kRegion)
+                       .convertToFormat(QImage::Format_RGBA8888);
+    for (int docY = std::max(top, kBlockTop);
+         docY < std::min(top + kRegion, kBlockTop + 30); ++docY) {
+      QRgb *row = reinterpret_cast<QRgb *>(frame.scanLine(docY - top));
+      for (int x = 200; x < 360; ++x) {
+        const std::uint32_t h =
+            (static_cast<std::uint32_t>(x / 8) * 131u +
+             static_cast<std::uint32_t>((docY - kBlockTop) / 8) * 71u +
+             static_cast<std::uint32_t>(phase) * 977u) *
+            2654435761u;
+        const int v = static_cast<int>(h >> 24);
+        row[x] = qRgba(v, v, v, 255);
+      }
+    }
+    return frame;
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "animated block: %s\n", what);
+    return false;
+  };
+  const auto poorStep = [](const AutoCapture::Outcome &out, AutoCapture::Event event,
+                           int delta) {
+    return out.event == event && out.estimate.motion.delta == delta &&
+           out.estimate.error > kMaxAmbiguousError;
+  };
+  const auto measured = [&](AutoCapture &session) {
+    for (const int top : {0, kTick, 2 * kTick}) {
+      const AutoCapture::Event event = session.feed(window(top, 0)).event;
+      if (event != AutoCapture::Event::Seeded && event != AutoCapture::Event::Appended)
+        return false;
+    }
+    return true;
+  };
+
+  AutoCapture onCadence(Axis::Vertical);
+  if (!measured(onCadence) ||
+      !poorStep(onCadence.feed(window(3 * kTick, 3)), AutoCapture::Event::Appended,
+                kTick))
+    return fail("a poorly matched step one tick long was not committed");
+
+  AutoCapture missed(Axis::Vertical);
+  if (!measured(missed) ||
+      missed.feed(window(2 * kTick, 0)).event != AutoCapture::Event::StillOnce ||
+      !poorStep(missed.feed(window(4 * kTick, 4)), AutoCapture::Event::Appended,
+                2 * kTick))
+    return fail("a poorly matched step two ticks long after a missed tick was "
+                "not committed");
+
+  AutoCapture offCadence(Axis::Vertical);
+  if (!measured(offCadence) ||
+      !poorStep(offCadence.feed(window(2 * kTick + 180, 3)),
+                AutoCapture::Event::Paused, 180))
+    return fail("a poorly matched step no tick accounts for was committed");
+  offCadence.abandonPause();
+  if (offCadence.resumeFromEnd() != kNotchesPerTick)
+    return fail("Continue does not scroll back the tick past the last "
+                "committed frame");
+
+  AutoCapture unmeasured(Axis::Vertical);
+  if (unmeasured.feed(window(2 * kTick, 0)).event != AutoCapture::Event::Seeded ||
+      !poorStep(unmeasured.feed(window(3 * kTick, 1)), AutoCapture::Event::Paused,
+                kTick))
+    return fail("a poorly matched step before any tick was measured was "
+                "committed");
+  return true;
+}
 } // namespace
 
 /// A session that concluded because the screen went still can be picked up
@@ -1096,8 +1255,8 @@ bool checkAutoResume() {
     static_cast<void>(session.feed(frameAt(40)));
   if (!session.reachedEnd())
     return true; // never concluded; nothing to resume, and nothing to prove
-  session.resumeFromEnd();
-  if (session.reachedEnd())
+  // A still screen moved nothing past the last band: nothing to scroll back.
+  if (session.resumeFromEnd() != 0 || session.reachedEnd())
     return false;
   static_cast<void>(session.feed(frameAt(60)));
   return session.keptFrames() >= keptBefore;
@@ -1369,6 +1528,10 @@ bool runStitchChecks() {
   if (!runRepeatedLinesChecks())
     return false;
   if (!runMissedTickChecks())
+    return false;
+  if (!runStreamingAliasChecks())
+    return false;
+  if (!runAnimatedBlockChecks())
     return false;
 
   if (!checkAutoResume())

@@ -246,8 +246,9 @@ void runCaptureScrollLoop(const std::shared_ptr<std::atomic<bool>> &stop,
 
 bool spawnScrollInjector(std::shared_ptr<std::atomic<bool>> stop,
                          std::shared_ptr<stitch::CaptureHandshake> handshake,
-                         int parkX, int parkY, stitch::Axis axis,
-                         const QString &outputName, QString &error) {
+                         int parkX, int parkY, int rewindNotches,
+                         stitch::Axis axis, const QString &outputName,
+                         QString &error) {
   // Called on a setup worker: connecting may block, but never owns UI state.
   if (stop->load(std::memory_order_acquire))
     return false;
@@ -261,12 +262,23 @@ bool spawnScrollInjector(std::shared_ptr<std::atomic<bool>> stop,
                            .arg(parkY)
                            .arg(outputName);
 
-  std::thread([stop, handshake, wlr, parkX, parkY, axis] {
+  std::thread([stop, handshake, wlr, parkX, parkY, rewindNotches, axis] {
     // Let the overlay's input-region commit land, then park inside the
     // selection so wheel events hit the page.
     if (!sleepUnlessStopped(kInputRegionSettleMs, *stop))
       return;
     wlr->park(parkX, parkY);
+    // The overlay waits for the page to settle before reading cycle 1, so
+    // the scroll back only has to be sent first, in groups no larger than a
+    // tick.
+    if (rewindNotches > 0)
+      qInfo().noquote()
+          << QStringLiteral("scroll-inject: back %1 notches").arg(rewindNotches);
+    for (int left = rewindNotches; left > 0; left -= stitch::kMaxNotchesPerTick) {
+      wlr->scroll(axis, -std::min(left, stitch::kMaxNotchesPerTick));
+      if (!sleepUnlessStopped(kScrollSettleMs, *stop))
+        return;
+    }
     const std::function<bool(int)> inject = [&](int notches) {
       qInfo().noquote() << QStringLiteral("scroll-inject: tick %1 notch%2")
                                .arg(notches)

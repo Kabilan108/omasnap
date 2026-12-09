@@ -223,6 +223,8 @@ omasnap --scroll
 Drag a region, then pick a direction: **Scroll ↓ / →** scrolls the page
 yourself while omasnap captures each step, and **Auto ↓ / →** scrolls it for
 you, one acknowledged notch at a time, stopping when the page stops moving.
+When Auto cannot verify a step, it pauses. Continue scrolls back to the last
+verified frame and tries again, and Done stitches what was verified.
 The frames are aligned and stitched into one image, copied, and shown in a timed
 preview. Keep it with the pin button, `Ctrl+P`, or `T` while hovered, or open its
 editor to annotate it; `Ctrl`+wheel zooms and the wheel scrolls it.

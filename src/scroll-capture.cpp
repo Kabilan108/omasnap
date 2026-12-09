@@ -301,8 +301,11 @@ void ScrollCapturePanel::startCapture(Mode mode, stitch::Axis axis) {
   worker->regionPhysical = regionPhysical().intersected(
       QRect(QPoint(), worker->output.bufferSize()));
   worker->debugDir = qEnvironmentVariable("OMASNAP_SCROLL_DEBUG_DIR");
+  // The session counts the notches behind each acknowledgment.
+  worker->autoSession.setNotchesPerTick(worker->notchesPerTick);
   worker_ = std::move(worker);
   autoStalled_ = false;
+  autoRewindNotches_ = 0;
   phase_ = Phase::Capturing;
   applyInputRegion();
   // The move puck lives inside the region, so the frame on screen right now
@@ -353,9 +356,10 @@ void ScrollCapturePanel::startInjector(bool continuing) {
     if (released_ || phase_ != Phase::Capturing || injectorStop_ != stop ||
         stop->load(std::memory_order_acquire))
       return;
+    const int rewind = continuing ? autoRewindNotches_ : 0;
     auto *watcher = new QFutureWatcher<QString>(this);
     connect(watcher, &QFutureWatcher<QString>::finished, this,
-            [this, watcher, stop, continuing] {
+            [this, watcher, stop, continuing, rewind] {
       const QString error = watcher->result();
       watcher->deleteLater();
       // Setup owns only copied values and can outlive this capture. A stale
@@ -379,15 +383,17 @@ void ScrollCapturePanel::startInjector(bool continuing) {
         workerFuture_ = QtConcurrent::run([this] { captureLoop(); });
         return;
       }
+      autoRewindNotches_ -= rewind; // the injector scrolls them back first
       setStatus(QStringLiteral("Auto-scrolling… · keep the pointer still · "
                                "Done stitches it"));
       workerFuture_ = QtConcurrent::run([this] { autoCaptureLoop(); });
     });
     watcher->setFuture(QtConcurrent::run(
-        [starter = injectorStarter_, stop, handshake, parkX, parkY,
+        [starter = injectorStarter_, stop, handshake, parkX, parkY, rewind,
          axis = axis_, output = monitor_.name] {
       QString error;
-      if (!starter(stop, handshake, parkX, parkY, axis, output, error) &&
+      if (!starter(stop, handshake, parkX, parkY, rewind, axis, output,
+                   error) &&
           error.isEmpty())
         error = QStringLiteral("No scroll injector available");
       return error;
@@ -651,8 +657,8 @@ void ScrollCapturePanel::autoCaptureLoop() {
       return;
     case Event::Paused:
       // Keep only verified content and hand control back. What is verified
-      // stays in the session, so Continue can pick it up from wherever the
-      // page is now.
+      // stays in the session, and Continue scrolls the page back to the last
+      // committed frame before picking it up.
       injectorStop_->store(true, std::memory_order_release);
       w.autoSession.abandonPause();
       postStatus(QStringLiteral("Auto-scroll paused: capture lost alignment · "
@@ -810,7 +816,9 @@ void ScrollCapturePanel::continueCapture() {
   autoStalled_ = false;
   stopRequested_ = false;
   applyInputRegion();
-  worker_->autoSession.resumeFromEnd(); // a stop looks just like an end
+  // A stop looks just like an end. A pause leaves the page past the last
+  // committed frame, which the new injector scrolls back to first.
+  autoRewindNotches_ += worker_->autoSession.resumeFromEnd();
   worker_->lastCycle = 0; // a new handshake counts from one again
   startInjector(true);
 }
@@ -821,6 +829,7 @@ void ScrollCapturePanel::returnToModeChoice() {
     return;
   stopWorker();
   autoStalled_ = false;
+  autoRewindNotches_ = 0;
   worker_.reset();
   injectorStop_.reset();
   handshake_.reset();
