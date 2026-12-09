@@ -36,6 +36,10 @@ screenshot tool, and it does not try to keep the Hyprland path working.
   pins pointer focus to an exclusive layer.)
 - Auto-scroll injects wheel events through a `zwlr_virtual_pointer_v1` bound to
   the capture output. Positive axis values scroll the page down on Niri.
+  Niri's click grab keeps pointer focus on the pressed surface, and releasing
+  the button does not move focus to the surface under the pointer until the
+  pointer moves again. The injector parks once and then holds still, so it
+  parks only after the press that chose Auto is released.
 - Notifications use `notify-send`; saved captures get an Edit action (Open and
   Edit under `--notify`) through a detached `omasnap --saved-notification` helper.
 

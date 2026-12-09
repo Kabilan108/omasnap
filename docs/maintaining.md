@@ -107,13 +107,14 @@ Every live test covers these, besides the approved items:
 
 - region, smart click, Space window capture, `--capture-fullscreen`, and the saved
   size matching the readout;
-- the corner preview: no keyboard taken from the focused app, the 10-second fade,
+- the corner preview: no keyboard taken from the focused app, the 7-second fade,
   keep with `t` while hovered;
 - editor-first (`--editor overlay`) and `W` to the floating window and back;
 - Save As floating, and its file written;
 - auto scroll capture of a long page, with seamless text in the stitched result;
 - pin drag moves on release, `r` reveals the file selected in scout, drag-out names
-  the saved file, `e` edits and Esc returns the edits to the same pin.
+  the saved file, `e` edits and Esc returns the edits to the same pin, and drag-out
+  then offers `<saved name>-edited.png` with the edits.
 
 ## Tester notes
 

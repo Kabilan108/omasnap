@@ -16,6 +16,11 @@ skip list. Remove an entry when its reason no longer holds.
 Newest first. One line per cycle that reached a proposal: date, upstream head
 examined, outcome.
 
+- 2026-12-08: integrated upstream `v1.27.0` (`b894dc8`): ported #261 with the shelf
+  toggle on `H`. Fixed fork #6 and fork #11, auto scroll never scrolling after a held
+  click, and seams auto scroll spliced silently (it now pauses instead). Shipped as
+  2026.12.09.
+
 - 2026-11-24: integrated upstream `v1.26.3` (`c382a92`): took #228, #241, #242 and
   #243 (less their Hyprland pieces), #223 and `8cd4799`; ported #222's icon, #243's
   pin toast timer, part of `5ec4434`, and a 500 ms bound from #207; declined the

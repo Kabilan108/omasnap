@@ -8,7 +8,11 @@
 #include <QImage>
 #include <QPainter>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
 #include <utility>
 #include <cstring>
 #include <atomic>
@@ -168,14 +172,90 @@ bool runLookaheadChecks() {
         !(*resolution.path == ForwardMatchPath{54, 18, 0.0}))
       return false;
   }
-  // Non-canonical cadence with matcher-grade errors is still accepted.
+  // A seam just past the error an Ambiguous pair may have poisons every path
+  // too: the lookahead chooses among close matches, never a poor one.
+  {
+    const double weak = kMaxAmbiguousError + 0.01;
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{54, 0.0}, {126, 0.0}}, false, 240),
+        literalSet({{18, weak}, {90, weak}}, false, 240),
+        literalSet({{72, 0.0}, {144, 0.0}, {216, 0.0}}, false, 240), true);
+    if (resolution.tag != Tag::Unresolved || !resolution.path)
+      return false;
+  }
+  // Non-canonical cadence with close matches is still accepted.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{420, 0.5}, {700, 0.525}}, true, 1200),
+        literalSet({{360, 0.625}, {640, 0.6625}}, false, 1200),
+        literalSet({{780, 0.75}, {1060, 0.8125}}, false, 1200), true);
+    if (resolution.tag != Tag::LowErrorPeriodic || !resolution.path ||
+        !(*resolution.path == ForwardMatchPath{420, 360, 1.875}))
+      return false;
+  }
+  // The same seams matched only as poorly as a random line of prose (the
+  // README recheck's 825 px seam had error 7.8) are kept as best effort and
+  // never committed.
   {
     const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
         literalSet({{420, 4.0}, {700, 4.2}}, true, 1200),
         literalSet({{360, 5.0}, {640, 5.3}}, false, 1200),
         literalSet({{780, 6.0}, {1060, 6.5}}, false, 1200), true);
-    if (resolution.tag != Tag::LowErrorPeriodic ||
+    if (resolution.tag != Tag::Unresolved || !resolution.path ||
         !(*resolution.path == ForwardMatchPath{420, 360, 15.0}))
+      return false;
+  }
+  // Nor is one whose sum the cumulative search cannot reach.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{825, 7.8}}, false, 891), literalSet({{75, 0.0}}, false, 891),
+        literalSet({{671, 8.1}}, false, 891), true);
+    if (resolution.tag != Tag::Unresolved)
+      return false;
+  }
+
+  // A true path with one seam just past the bar pauses; it never promotes an
+  // alias that only the out-of-reach rule accepts (a review fixture: 105/15
+  // read as 105/159, adding 144 rows).
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{105, 1.1279}}, false, 240),
+        literalSet({{15, 1.6184}, {159, 1.6292}}, false, 240),
+        literalSet({{120, 2.0676}}, false, 240), true, 7);
+    if (resolution.tag != Tag::Unresolved || !resolution.path ||
+        resolution.path->firstDelta != 105 || resolution.path->secondDelta != 15)
+      return false;
+  }
+  // Nor does a commit-grade alias win over a better path that lost a seam.
+  {
+    const ForwardLookaheadResolution resolution = resolveForwardCandidateSets(
+        literalSet({{54, 0.1}, {126, 1.9}}, false, 240),
+        literalSet({{18, 0.1}, {90, 1.9}}, false, 240),
+        literalSet({{72, 2.1}, {216, 1.9}}, false, 240), true);
+    if (resolution.tag != Tag::Unresolved)
+      return false;
+  }
+
+  // A probe that stood still ends the capture only at a seam that matches
+  // closely: a lone poor candidate is neither a unique basin nor a physically
+  // bounded one, so the end pauses instead of committing it.
+  {
+    const GrayView frame = uniqueDocumentGray(0);
+    ForwardCandidateSet first;
+    first.candidates = {{60, 8.0}};
+    first.searchMaxDelta = 240;
+    const ForwardLookahead pending(frame, frame, Axis::Vertical, first,
+                                   {{MotionKind::Unmatchable, 0}, 8.0, 1.0});
+    if (pending.uniqueCandidateAtMost(100))
+      return false;
+    const ForwardLookaheadResolution resolution = pending.resolveAuto(frame);
+    if (resolution.tag != Tag::StationaryProbe || !resolution.firstMatch ||
+        resolution.firstMatch->tag != StationaryProbeFirstMatch::Tag::Ambiguous ||
+        resolution.firstMatch->candidate)
+      return false;
+    const AutoProbeDecision decision = autoProbeDecision(resolution, 1, std::nullopt);
+    if (decision.kind != AutoProbeDecision::Kind::Pause ||
+        decision.pauseReason != AutoProbeDecision::PauseReason::Stationary)
       return false;
   }
 
@@ -470,6 +550,8 @@ bool runAutoCaptureChecks() {
     const QImage stitched = session.finish(error);
     if (stitched.isNull() || stitched.height() != 360 + out.firstDelta)
       return false;
+    if (session.resumeFromEnd() != 0)
+      return false; // the probes after F1 moved nothing
   }
   // (e) An unresolvable probe pauses holding the frames; abandoning keeps only
   // verified content.
@@ -490,7 +572,628 @@ bool runAutoCaptureChecks() {
     if (stitched.isNull() || stitched.height() != 360 ||
         session.unverifiedSeams() != 0)
       return false;
+    // The page stands a tick and the probe past the frame Continue resumes
+    // from.
+    if (session.resumeFromEnd() != kNotchesPerTick + kProbeNotches)
+      return false;
   }
+  return true;
+}
+} // namespace
+
+namespace {
+constexpr int kNumberedWidth = 400;
+constexpr int kNumberedPitch = 20;
+constexpr int kNumberedViewport = 300;
+constexpr QRgb kNumberedInk = 0xffdcdcdc;
+
+/// Lines whose text is identical and that differ only in a narrow column of
+/// line-number bits at the left edge, inside the margin the sampled matcher
+/// skips (fork issue #6). From line number `indentFrom` on, if given, the
+/// text sits one character further right, as a third digit pushes it.
+QImage numberedLinesDocument(int lines, int indentFrom = 0) {
+  QImage doc(kNumberedWidth, lines * kNumberedPitch, QImage::Format_RGB32);
+  doc.fill(0xff202020);
+  for (int line = 0; line < lines; ++line) {
+    const int indent = indentFrom > 0 && line + 1 >= indentFrom ? 12 : 0;
+    for (int glyphRow = 4; glyphRow < 14; ++glyphRow) {
+      QRgb *row = reinterpret_cast<QRgb *>(
+          doc.scanLine(line * kNumberedPitch + glyphRow));
+      for (int bit = 0; bit < 7; ++bit)
+        if (((line + 1) >> bit) & 1)
+          std::fill_n(row + 4 + static_cast<std::ptrdiff_t>(bit) * 4, 4,
+                      kNumberedInk);
+      for (int x = 48; x < 368; ++x)
+        if ((x / 4 + glyphRow) % 3 != 0)
+          row[x + indent] = kNumberedInk;
+    }
+  }
+  return doc;
+}
+
+/// The same page on its side, for a horizontal capture.
+QImage sideways(const QImage &frame) {
+  QImage turned(frame.height(), frame.width(), QImage::Format_RGBA8888);
+  for (int y = 0; y < frame.height(); ++y)
+    for (int x = 0; x < frame.width(); ++x)
+      turned.setPixel(y, x, frame.pixel(x, y));
+  return turned;
+}
+
+/// A real scroll across near-identical numbered lines is motion, by exactly
+/// the distance scrolled, whether or not it is a whole number of lines; a
+/// change in place is not; and automatic capture stitches every line once.
+bool runNumberedLinesChecks() {
+  const QImage doc = numberedLinesDocument(60);
+  const auto window = [&](int top) {
+    return doc.copy(0, top, kNumberedWidth, kNumberedViewport)
+        .convertToFormat(QImage::Format_RGBA8888);
+  };
+  const auto gray = [&](const QImage &frame) {
+    return downsampleToGray(frame, Axis::Vertical);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "numbered lines: %s\n", what);
+    return false;
+  };
+  for (const int step : {60, 66, 46}) {
+    const MotionEstimate est =
+        classifyMotion(gray(window(120)), gray(window(120 + step)), Axis::Vertical);
+    if (est.motion.kind != MotionKind::Forward || est.motion.delta != step)
+      return fail("a scroll was not read as forward motion by the scrolled distance");
+    const MotionEstimate across = classifyMotion(
+        downsampleToGray(sideways(window(120)), Axis::Horizontal),
+        downsampleToGray(sideways(window(120 + step)), Axis::Horizontal),
+        Axis::Horizontal);
+    if (across.motion.kind != MotionKind::Forward || across.motion.delta != step)
+      return fail("a sideways scroll was not read as motion by the scrolled distance");
+  }
+  // A cursor blinking in the number column is a change in place, not motion,
+  // so the end of the page is still found.
+  QImage blinked = window(900);
+  std::fill_n(reinterpret_cast<QRgb *>(blinked.scanLine(150)) + 4, 8, 0xffffffff);
+  if (classifyMotion(gray(window(900)), gray(blinked), Axis::Vertical).motion.kind !=
+      MotionKind::Stationary)
+    return fail("a change in place was read as motion");
+
+  // A still page with one line of text and a cursor blinking in the margin,
+  // below it: a shift that compares only blank lines must not count as motion.
+  QImage still(400, 600, QImage::Format_RGBA8888);
+  still.fill(Qt::white);
+  for (int y = 250; y < 260; ++y)
+    for (int x = 40; x < 360; x += 2)
+      still.setPixel(x, y, qRgb(0, 0, 0));
+  QImage cursor = still;
+  for (int y = 350; y < 362; ++y)
+    for (int x = 4; x < 8; ++x)
+      cursor.setPixel(x, y, qRgb(0, 0, 0));
+  if (classifyMotion(gray(still), gray(cursor), Axis::Vertical).motion.kind !=
+          MotionKind::Stationary ||
+      classifyMotion(downsampleToGray(sideways(still), Axis::Horizontal),
+                     downsampleToGray(sideways(cursor), Axis::Horizontal),
+                     Axis::Horizontal)
+              .motion.kind != MotionKind::Stationary)
+    return fail("a cursor blinking beside blank lines was read as motion");
+
+  AutoCapture session(Axis::Vertical);
+  if (session.feed(window(0)).event != AutoCapture::Event::Seeded)
+    return fail("the first frame did not seed");
+  int previous = 0;
+  for (const int top : {60, 126, 186, 252, 298, 360, 426, 480, 546, 600, 666,
+                        720, 786, 840, 900}) {
+    const AutoCapture::Outcome out = session.feed(window(top));
+    if (out.event != AutoCapture::Event::Appended ||
+        out.estimate.motion.delta != top - previous)
+      return fail("a step was not appended by the scrolled distance");
+    previous = top;
+  }
+  if (session.feed(blinked).event != AutoCapture::Event::StillOnce ||
+      session.feed(window(900)).event != AutoCapture::Event::ReachedEnd)
+    return fail("the end of the page was not confirmed");
+  QString error;
+  const QImage stitched = session.finish(error);
+  if (stitched.convertToFormat(QImage::Format_RGBA8888) !=
+      doc.convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch is not every line once, in order");
+  return true;
+}
+
+/// Where a third digit pushes the text right, a frame that shows both kinds
+/// of line looks unchanged at its ends, so the samples leave those ends out.
+/// That can put the scroll beyond the samples' reach and leave an alias a
+/// line short standing out (the 400-line recheck read 600 px as 550). The
+/// exact translation reads the scroll, and automatic capture across the
+/// change stitches every line once.
+bool runIndentedLinesChecks() {
+  const QImage doc = numberedLinesDocument(200, 100);
+  const auto window = [&](int top) {
+    return doc.copy(0, top, kNumberedWidth, kNumberedViewport)
+        .convertToFormat(QImage::Format_RGBA8888);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "indented lines: %s\n", what);
+    return false;
+  };
+  const MotionEstimate est =
+      classifyMotion(downsampleToGray(window(1760), Axis::Vertical),
+                     downsampleToGray(window(1880), Axis::Vertical), Axis::Vertical);
+  if (est.motion.kind != MotionKind::Forward || est.motion.delta != 120)
+    return fail("a scroll across the indent was not read by the scrolled distance");
+  const MotionEstimate across = classifyMotion(
+      downsampleToGray(sideways(window(1760)), Axis::Horizontal),
+      downsampleToGray(sideways(window(1880)), Axis::Horizontal), Axis::Horizontal);
+  if (across.motion.kind != MotionKind::Forward || across.motion.delta != 120)
+    return fail("a sideways scroll across the indent was not read by the scrolled "
+                "distance");
+
+  AutoCapture session(Axis::Vertical);
+  if (session.feed(window(0)).event != AutoCapture::Event::Seeded)
+    return fail("the first frame did not seed");
+  const int bottom = doc.height() - kNumberedViewport;
+  int top = 0;
+  for (int next = 80; top < bottom; next = std::min(bottom, next + 120)) {
+    const AutoCapture::Outcome out = session.feed(window(next));
+    if (out.event != AutoCapture::Event::Appended ||
+        out.estimate.motion.delta != next - top)
+      return fail("a step was not appended by the scrolled distance");
+    top = next;
+  }
+  if (session.feed(window(bottom)).event != AutoCapture::Event::StillOnce ||
+      session.feed(window(bottom)).event != AutoCapture::Event::ReachedEnd)
+    return fail("the end of the page was not confirmed");
+  QString error;
+  if (session.finish(error).convertToFormat(QImage::Format_RGBA8888) !=
+      doc.convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch is not every line once, in order");
+  return true;
+}
+
+constexpr QRgb kThumbInk = 0xff909090;
+constexpr int kThumbWidth = 6;
+
+/// The page as a viewer with a scrollbar shows it at `top`: a thumb at the
+/// right edge, inside the margin the sampled matcher skips, placed as a
+/// scrollbar places it, and with `bothEdges` a second one at the left edge.
+QImage withScrollbar(const QImage &doc, int top, bool bothEdges = false) {
+  QImage frame = doc.copy(0, top, kNumberedWidth, kNumberedViewport)
+                     .convertToFormat(QImage::Format_RGBA8888);
+  const int length = kNumberedViewport * kNumberedViewport / doc.height();
+  const int start = top * (kNumberedViewport - length) /
+                    (doc.height() - kNumberedViewport);
+  for (int y = start; y < start + length; ++y) {
+    QRgb *row = reinterpret_cast<QRgb *>(frame.scanLine(y));
+    std::fill_n(row + kNumberedWidth - kThumbWidth - 2, kThumbWidth, kThumbInk);
+    if (bothEdges)
+      std::fill_n(row, 4, kThumbInk);
+  }
+  return frame;
+}
+
+/// A strip that changes at one edge of the region (a scrollbar thumb that
+/// moves with the page, a tooltip sliding out of a corner) does not hide the
+/// motion of near-identical numbered lines, and automatic capture of such a
+/// page stitches every line once. That holds on a short page too, whose
+/// thumb is long and leaves its place between frames, so it disagrees with
+/// the scroll on more of the compared lines than a long page's thumb. Edge
+/// strips never stand in for the page: a thumb at each edge, or a still page
+/// beside a strip of another pane that scrolls, is not read as a shift the
+/// page did not make.
+bool runEdgeStripChecks() {
+  const auto gray = [](const QImage &frame) {
+    return downsampleToGray(frame, Axis::Vertical);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "edge strip: %s\n", what);
+    return false;
+  };
+  const auto movedBy = [](const MotionEstimate &est, int step) {
+    return est.motion.kind == MotionKind::Forward && est.motion.delta == step;
+  };
+  for (const int lines : {240, 100}) {
+    const QImage doc = numberedLinesDocument(lines);
+    for (const int step : {60, 66, 46}) {
+      const QImage before = withScrollbar(doc, 1200);
+      const QImage after = withScrollbar(doc, 1200 + step);
+      if (!movedBy(classifyMotion(gray(before), gray(after), Axis::Vertical), step))
+        return fail("a scroll beside a moving thumb was not read by the scrolled distance");
+      if (!movedBy(classifyMotion(downsampleToGray(sideways(before), Axis::Horizontal),
+                                  downsampleToGray(sideways(after), Axis::Horizontal),
+                                  Axis::Horizontal),
+                   step))
+        return fail("a sideways scroll beside a moving thumb was not read by the "
+                    "scrolled distance");
+      QImage tooltip = before;
+      QPainter(&tooltip).fillRect(kNumberedWidth - 28, kNumberedViewport - 13, 28,
+                                  13, QColor(0x14, 0x14, 0x18));
+      if (!movedBy(classifyMotion(gray(tooltip), gray(after), Axis::Vertical), step))
+        return fail("a scroll as a tooltip left the corner was not read by the "
+                    "scrolled distance");
+      // Marks in the scrollbar's track (find-in-page hits, change markers)
+      // stay put while the thumb and the page move.
+      const auto marked = [](QImage frame) {
+        QPainter painter(&frame);
+        for (int mark = 0; mark < 6; ++mark)
+          painter.fillRect(kNumberedWidth - kThumbWidth - 2,
+                           20 + mark * (kNumberedViewport - 40) / 6, kThumbWidth,
+                           3, QColor(0xe0, 0x60, 0x20));
+        painter.end();
+        return frame;
+      };
+      if (!movedBy(classifyMotion(gray(marked(before)), gray(marked(after)),
+                                  Axis::Vertical),
+                   step))
+        return fail("a scroll beside a thumb and still track marks was not read "
+                    "by the scrolled distance");
+    }
+
+    AutoCapture session(Axis::Vertical);
+    if (session.feed(withScrollbar(doc, 0)).event != AutoCapture::Event::Seeded)
+      return fail("the first frame did not seed");
+    const int bottom = doc.height() - kNumberedViewport;
+    int top = 0;
+    for (int i = 0; top < bottom; ++i) {
+      const int next = std::min(bottom, top + (i % 3 == 0 ? 60 : i % 3 == 1 ? 66 : 54));
+      const AutoCapture::Outcome out = session.feed(withScrollbar(doc, next));
+      if (out.event != AutoCapture::Event::Appended ||
+          out.estimate.motion.delta != next - top)
+        return fail("a step beside a moving thumb was not appended by the scrolled "
+                    "distance");
+      top = next;
+    }
+    if (session.feed(withScrollbar(doc, bottom)).event !=
+            AutoCapture::Event::StillOnce ||
+        session.feed(withScrollbar(doc, bottom)).event !=
+            AutoCapture::Event::ReachedEnd)
+      return fail("the end of the page beside a thumb was not confirmed");
+    QString error;
+    const QImage stitched = session.finish(error);
+    const int page = kNumberedWidth - kThumbWidth - 2;
+    if (stitched.size() != doc.size() ||
+        stitched.copy(0, 0, page, doc.height()).convertToFormat(QImage::Format_RGBA8888) !=
+            doc.copy(0, 0, page, doc.height()).convertToFormat(QImage::Format_RGBA8888))
+      return fail("the stitch beside a thumb is not every line once, in order");
+  }
+
+  // On a short page the thumbs move a whole line for this step, so a search
+  // without the numbers would line up the thumbs instead.
+  const QImage shortDoc = numberedLinesDocument(60);
+  const MotionEstimate both =
+      classifyMotion(gray(withScrollbar(shortDoc, 120, true)),
+                     gray(withScrollbar(shortDoc, 200, true)), Axis::Vertical);
+  if ((both.motion.kind == MotionKind::Forward ||
+       both.motion.kind == MotionKind::Reverse) &&
+      !movedBy(both, 80))
+    return fail("thumbs at both edges were read as a shift the page did not make");
+
+  // Another pane at the right edge of the region scrolls by whole lines while
+  // the page stands still.
+  QImage still = shortDoc.copy(0, 600, kNumberedWidth, kNumberedViewport)
+                     .convertToFormat(QImage::Format_RGBA8888);
+  QImage beside = still;
+  QPainter(&still).drawImage(QPoint(kNumberedWidth - 30, 0), shortDoc,
+                             QRect(4, 300, 28, kNumberedViewport));
+  QPainter(&beside).drawImage(QPoint(kNumberedWidth - 30, 0), shortDoc,
+                              QRect(4, 360, 28, kNumberedViewport));
+  if (classifyMotion(gray(still), gray(beside), Axis::Vertical).motion.kind !=
+      MotionKind::Stationary)
+    return fail("a still page beside a scrolling strip was read as motion");
+  return true;
+}
+
+/// The numbered page with its numbers painted out: every line the same.
+QImage repeatedLinesDocument(int lines) {
+  QImage doc = numberedLinesDocument(lines);
+  QPainter(&doc).fillRect(0, 0, 40, doc.height(), QColor(0x20, 0x20, 0x20));
+  return doc;
+}
+
+/// A viewer of identical log lines over a 4000 px document, as the review of
+/// the edge-strip fix drew it: 1200x800, a line every 20 px, and a 160 px
+/// scrollbar thumb at the right edge placed by the scroll offset.
+QImage logLinesFrame(int top) {
+  constexpr int width = 1200;
+  constexpr int height = 800;
+  constexpr int document = 4000;
+  constexpr int pitch = 20;
+  QImage frame(width, height, QImage::Format_RGB32);
+  frame.fill(qRgb(245, 245, 245));
+  const int thumbLength = height * height / document;
+  const int thumbStart = top * (height - thumbLength) / (document - height);
+  for (int y = 0; y < height; ++y) {
+    QRgb *row = reinterpret_cast<QRgb *>(frame.scanLine(y));
+    if ((y + top) % pitch >= 5 && (y + top) % pitch < 14)
+      for (int x = 64; x < 1000; ++x)
+        row[x] = (x - 64) / 6 % 3 != 0 ? qRgb(35, 35, 35) : qRgb(245, 245, 245);
+    if (y >= thumbStart && y < thumbStart + thumbLength)
+      std::fill_n(row + 1184, 12, qRgb(130, 130, 130));
+  }
+  return frame;
+}
+
+/// On a page of identical lines, nothing but an edge strip tells one shift
+/// from another, and an edge strip never says how the page moved: not a
+/// thumb lined up by its own short move, not the one shift that leaves both
+/// thumbs out of the overlap, and not another pane that scrolls beside the
+/// still page, which must not keep automatic capture from ending.
+bool runRepeatedLinesChecks() {
+  const auto gray = [](const QImage &frame) {
+    return downsampleToGray(frame, Axis::Vertical);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "repeated lines: %s\n", what);
+    return false;
+  };
+  const auto onlyTheScroll = [](const MotionEstimate &est, MotionKind kind, int step) {
+    const bool moved = est.motion.kind == MotionKind::Forward ||
+                       est.motion.kind == MotionKind::Reverse;
+    return !moved || (est.motion.kind == kind && est.motion.delta == step);
+  };
+  // Up and down 200 px: the thumb moves 40 px, two whole lines.
+  if (!onlyTheScroll(classifyMotion(gray(logLinesFrame(400)), gray(logLinesFrame(200)),
+                                    Axis::Vertical),
+                     MotionKind::Reverse, 200) ||
+      !onlyTheScroll(classifyMotion(gray(logLinesFrame(200)), gray(logLinesFrame(400)),
+                                    Axis::Vertical),
+                     MotionKind::Forward, 200))
+    return fail("a thumb's move on identical lines was read as the page's");
+  // One shift of five whole lines leaves both thumbs out of the overlap.
+  for (const auto &[lines, top, step] :
+       {std::array{60, 400, 120}, std::array{100, 800, 80}}) {
+    const QImage doc = repeatedLinesDocument(lines);
+    if (!onlyTheScroll(classifyMotion(gray(withScrollbar(doc, top)),
+                                      gray(withScrollbar(doc, top + step)),
+                                      Axis::Vertical),
+                       MotionKind::Forward, step))
+      return fail("the shift that leaves out both thumbs was read as the page's");
+  }
+
+  // Another pane at the right edge scrolls a line per frame beside a still
+  // page of identical lines.
+  const QImage page = repeatedLinesDocument(60);
+  const QImage pane = numberedLinesDocument(60);
+  const auto besidePane = [&](int paneTop) {
+    QImage frame = page.copy(0, 600, kNumberedWidth, kNumberedViewport)
+                       .convertToFormat(QImage::Format_RGBA8888);
+    QPainter(&frame).drawImage(QPoint(kNumberedWidth - 30, 0), pane,
+                               QRect(4, paneTop, 28, kNumberedViewport));
+    return frame;
+  };
+  AutoCapture session(Axis::Vertical);
+  if (session.feed(besidePane(300)).event != AutoCapture::Event::Seeded ||
+      session.feed(besidePane(300 + kNumberedPitch)).event !=
+          AutoCapture::Event::StillOnce ||
+      session.feed(besidePane(300 + 2 * kNumberedPitch)).event !=
+          AutoCapture::Event::ReachedEnd)
+    return fail("a pane scrolling beside a still page kept capture from ending");
+  return true;
+}
+
+constexpr int kProseWidth = 640;
+constexpr int kProsePitch = 25;
+
+/// Paragraphs of monospace text in a dark theme, as a viewer shows a README:
+/// lines mostly unlike each other, yet text shifted by a wrong distance still
+/// matches about as well as the README recheck's spliced seams did.
+QImage proseDocument(int lines, std::uint32_t seed) {
+  QImage doc(kProseWidth, lines * kProsePitch, QImage::Format_RGB32);
+  doc.fill(0xff202024);
+  std::uint32_t state = seed * 2654435761u + 1;
+  const auto next = [&state] {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  int paragraphLeft = 0;
+  for (int line = 0; line < lines; ++line) {
+    if (paragraphLeft == 0) {
+      paragraphLeft = 2 + static_cast<int>(next() % 6);
+      continue;
+    }
+    --paragraphLeft;
+    const int chars = 12 + static_cast<int>(next() % 50);
+    for (int c = 0; c < chars; ++c) {
+      if (next() % 6 == 0)
+        continue;
+      const std::uint32_t glyph = next();
+      for (int glyphY = 0; glyphY < 14; ++glyphY) {
+        QRgb *row = reinterpret_cast<QRgb *>(
+            doc.scanLine(line * kProsePitch + 6 + glyphY));
+        for (int glyphX = 0; glyphX < 7; ++glyphX)
+          if ((glyph >> ((glyphY / 2) * 4 + glyphX / 2)) & 1 &&
+              (glyphX + glyphY) % 3 != 0)
+            row[4 + c * 10 + glyphX] = 0xffd0d0d0;
+      }
+    }
+  }
+  return doc;
+}
+
+/// A wheel tick the page misses (a late paint, a swallowed event) lands on
+/// top of the next one. At the cadence of the README recheck, 600 px a tick
+/// across a 1336 px region, the doubled step leaves less overlap than the
+/// matcher may use, and the probe that follows must not commit a seam it only
+/// guessed: the capture pauses, or appends what the page really did. At the
+/// fitted cadence the doubled step still overlaps and is appended exactly.
+bool runMissedTickChecks() {
+  constexpr int kRegion = 1336;
+  constexpr int kNotch = 75;
+  const auto fail = [](const char *what, std::uint32_t page) {
+    std::fprintf(stderr, "missed tick (page %u): %s\n", page, what);
+    return false;
+  };
+  const auto capture = [&](std::uint32_t page, int step, bool mustAppend) {
+    const QImage doc = proseDocument(160, page);
+    const auto window = [&](int top) {
+      return doc.copy(0, top, kProseWidth, kRegion)
+          .convertToFormat(QImage::Format_RGBA8888);
+    };
+    AutoCapture session(Axis::Vertical);
+    const int missed = kNotch + 2 * step;
+    const int last = missed + 2 * step + kNotch;
+    for (const int top : {0, kNotch, kNotch + step, missed, missed, missed + 2 * step,
+                          last}) {
+      const AutoCapture::Event event = session.feed(window(top)).event;
+      if (event == AutoCapture::Event::Paused || event == AutoCapture::Event::Halted) {
+        if (mustAppend)
+          return fail("the doubled step stopped the capture", page);
+        session.abandonPause();
+        break;
+      }
+    }
+    QString error;
+    const QImage stitched = session.finish(error);
+    if (stitched.isNull() ||
+        stitched.convertToFormat(QImage::Format_RGBA8888) !=
+            doc.copy(0, 0, kProseWidth, stitched.height())
+                .convertToFormat(QImage::Format_RGBA8888))
+      return fail("a band the page did not make was committed", page);
+    if (mustAppend && stitched.height() != last + kRegion)
+      return fail("the doubled step was not appended", page);
+    return true;
+  };
+  for (std::uint32_t page = 1; page <= 3; ++page) {
+    if (!capture(page, 600, false))
+      return false;
+    if (!capture(page, kNotch * fittedNotchesPerTick(kRegion, kNotch), true))
+      return false;
+  }
+
+  // Whatever one notch moves, two fitted steps stay within the matcher's
+  // reach of a region with no unchanged edges.
+  for (const int extent : {120, 300, 600, 1336, 2160}) {
+    const int reach = extent - std::max(extent / kMinOverlapDen, kMinOverlapPixels);
+    for (const double perNotch : {7.0, 15.0, 33.0, 53.5, 75.0, 79.0, 120.0}) {
+      const int notches = fittedNotchesPerTick(extent, perNotch);
+      if (notches > 1 && 2 * notches * perNotch > reach) {
+        std::fprintf(stderr, "missed tick: %d notches of %.1f px overreach a %d px "
+                             "region when doubled\n",
+                     notches, perNotch, extent);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/// A step that matches only poorly pauses streaming. In a 300 px region a
+/// tick of 100 px is already a third of it, and a missed tick doubles the
+/// next step past what the matcher can align on this page: it finds a
+/// one-tick alias that stands out, which must stop the capture rather than
+/// drop the 100 px between. Continue then scrolls back to the last committed
+/// frame and carries on from there, and Continue anyway keeps the alias.
+bool runStreamingAliasChecks() {
+  constexpr int kRegion = 300;
+  constexpr int kTick = 100;
+  const QImage doc = proseDocument(400, 2);
+  const auto window = [&](int top) {
+    return doc.copy(0, top, kProseWidth, kRegion)
+        .convertToFormat(QImage::Format_RGBA8888);
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "streaming alias: %s\n", what);
+    return false;
+  };
+  const auto pauseAtMissedTick = [&](AutoCapture &session) {
+    session.setNotchesPerTick(1); // the region fits one notch a tick
+    for (const int top : {0, kTick, 2 * kTick, 3 * kTick}) {
+      const AutoCapture::Event event = session.feed(window(top)).event;
+      if (event != AutoCapture::Event::Seeded && event != AutoCapture::Event::Appended)
+        return false;
+    }
+    if (session.feed(window(3 * kTick)).event != AutoCapture::Event::StillOnce)
+      return false;
+    const AutoCapture::Outcome out = session.feed(window(5 * kTick));
+    return out.event == AutoCapture::Event::Paused &&
+           out.ack == AutoCapture::Ack::Hold && out.hasBestEffort &&
+           out.estimate.error > kMaxAmbiguousError &&
+           out.estimate.motion.delta != 2 * kTick && session.keptFrames() == 4;
+  };
+
+  AutoCapture session(Axis::Vertical);
+  if (!pauseAtMissedTick(session))
+    return fail("an out-of-reach step was not paused on");
+  session.abandonPause();
+  // Both ticks since the frame at 300 reached the page.
+  if (session.resumeFromEnd() != 2)
+    return fail("Continue does not scroll back the two notches past the last "
+                "committed frame");
+  if (session.feed(window(3 * kTick)).event != AutoCapture::Event::StillOnce)
+    return fail("the page scrolled back to the last committed frame did not "
+                "match it");
+  for (const int top : {4 * kTick, 5 * kTick, 6 * kTick}) {
+    const AutoCapture::Outcome out = session.feed(window(top));
+    if (out.event != AutoCapture::Event::Appended || out.estimate.motion.delta != kTick)
+      return fail("Continue did not carry on from the last committed frame");
+  }
+  QString error;
+  const QImage stitched = session.finish(error);
+  if (stitched.convertToFormat(QImage::Format_RGBA8888) !=
+      doc.copy(0, 0, kProseWidth, 6 * kTick + kRegion)
+          .convertToFormat(QImage::Format_RGBA8888))
+    return fail("the stitch across Continue is not every line once, in order");
+
+  AutoCapture anyway(Axis::Vertical);
+  if (!pauseAtMissedTick(anyway))
+    return fail("an out-of-reach step was not paused on");
+  const AutoCapture::Outcome kept = anyway.continueAnyway();
+  if (kept.event != AutoCapture::Event::Committed ||
+      kept.ack != AutoCapture::Ack::Normal || kept.firstDelta == 2 * kTick ||
+      kept.secondDelta != 0 || anyway.keptFrames() != 5 ||
+      anyway.unverifiedSeams() != 1)
+    return fail("Continue anyway did not keep the paused step");
+  if (anyway.feed(window(6 * kTick)).event != AutoCapture::Event::Appended)
+    return fail("capture did not stream on after Continue anyway");
+  return true;
+}
+
+/// An animated block that scrolls with the page keeps its steps from
+/// matching closely. One pair cannot tell that from an alias past the
+/// matcher's reach, even one a tick long, so the capture stops there with the
+/// step kept as the best effort.
+bool runAnimatedBlockChecks() {
+  constexpr int kRegion = 400;
+  constexpr int kTick = 120;
+  constexpr int kBlockTop = 500;
+  const QImage doc = proseDocument(200, 1);
+  // `phase` picks the block's animation frame: the index of the capture
+  // frame once it plays, 0 while it holds still.
+  const auto window = [&](int top, int phase) {
+    QImage frame = doc.copy(0, top, kProseWidth, kRegion)
+                       .convertToFormat(QImage::Format_RGBA8888);
+    for (int docY = std::max(top, kBlockTop);
+         docY < std::min(top + kRegion, kBlockTop + 30); ++docY) {
+      QRgb *row = reinterpret_cast<QRgb *>(frame.scanLine(docY - top));
+      for (int x = 200; x < 360; ++x) {
+        const std::uint32_t h =
+            (static_cast<std::uint32_t>(x / 8) * 131u +
+             static_cast<std::uint32_t>((docY - kBlockTop) / 8) * 71u +
+             static_cast<std::uint32_t>(phase) * 977u) *
+            2654435761u;
+        const int v = static_cast<int>(h >> 24);
+        row[x] = qRgba(v, v, v, 255);
+      }
+    }
+    return frame;
+  };
+  const auto fail = [](const char *what) {
+    std::fprintf(stderr, "animated block: %s\n", what);
+    return false;
+  };
+
+  AutoCapture session(Axis::Vertical);
+  for (const int top : {0, kTick, 2 * kTick}) {
+    const AutoCapture::Event event = session.feed(window(top, 0)).event;
+    if (event != AutoCapture::Event::Seeded && event != AutoCapture::Event::Appended)
+      return fail("the still page did not stream");
+  }
+  const AutoCapture::Outcome out = session.feed(window(3 * kTick, 3));
+  if (out.event != AutoCapture::Event::Paused || !out.hasBestEffort ||
+      out.estimate.motion.delta != kTick ||
+      out.estimate.error <= kMaxAmbiguousError || session.keptFrames() != 3)
+    return fail("a poorly matched step a tick long was committed");
+  const AutoCapture::Outcome kept = session.continueAnyway();
+  if (kept.event != AutoCapture::Event::Committed || kept.firstDelta != kTick ||
+      session.keptFrames() != 4 || session.unverifiedSeams() != 1)
+    return fail("Continue anyway did not keep the paused step");
   return true;
 }
 } // namespace
@@ -522,8 +1225,8 @@ bool checkAutoResume() {
     static_cast<void>(session.feed(frameAt(40)));
   if (!session.reachedEnd())
     return true; // never concluded; nothing to resume, and nothing to prove
-  session.resumeFromEnd();
-  if (session.reachedEnd())
+  // A still screen moved nothing past the last band: nothing to scroll back.
+  if (session.resumeFromEnd() != 0 || session.reachedEnd())
     return false;
   static_cast<void>(session.feed(frameAt(60)));
   return session.keptFrames() >= keptBefore;
@@ -785,6 +1488,20 @@ bool runStitchChecks() {
   if (!runLookaheadChecks())
     return false;
   if (!runAutoCaptureChecks())
+    return false;
+  if (!runNumberedLinesChecks())
+    return false;
+  if (!runIndentedLinesChecks())
+    return false;
+  if (!runEdgeStripChecks())
+    return false;
+  if (!runRepeatedLinesChecks())
+    return false;
+  if (!runMissedTickChecks())
+    return false;
+  if (!runStreamingAliasChecks())
+    return false;
+  if (!runAnimatedBlockChecks())
     return false;
 
   if (!checkAutoResume())

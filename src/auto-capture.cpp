@@ -33,6 +33,11 @@ bool imageIsUniform(const QImage &image) {
 }
 } // namespace
 
+int fittedNotchesPerTick(int extent, double perNotch) {
+  const double notches = std::floor(extent * kMaxStepFraction / std::max(perNotch, 1.0));
+  return std::clamp(static_cast<int>(notches), 1, kMaxNotchesPerTick);
+}
+
 // --- AutoStepCalibration ------------------------------------------------------
 
 void AutoStepCalibration::recordVerifiedNormalStep(int delta) {
@@ -164,7 +169,38 @@ AutoCapture::Outcome AutoCapture::outcome(Event event, Ack ack) const {
   return result;
 }
 
+void AutoCapture::countAcknowledged() {
+  switch (pendingAck_) {
+  case Ack::Normal:
+    notchesUnseen_ += notchesPerTick_;
+    break;
+  case Ack::Probe:
+    notchesUnseen_ += kProbeNotches;
+    break;
+  case Ack::Hold:
+    break;
+  }
+  pendingAck_ = Ack::Hold;
+}
+
+void AutoCapture::clearWheelInput() {
+  notchesMoved_ = 0;
+  notchesUnseen_ = 0;
+}
+
+void AutoCapture::markMoved() {
+  notchesMoved_ += notchesUnseen_;
+  notchesUnseen_ = 0;
+}
+
 AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
+  countAcknowledged();
+  const Outcome result = consume(input);
+  pendingAck_ = result.ack;
+  return result;
+}
+
+AutoCapture::Outcome AutoCapture::consume(const QImage &input) {
   if (state_ == State::Halted) {
     Outcome result = outcome(Event::Halted, Ack::Hold);
     result.haltReason = haltReason_;
@@ -209,6 +245,7 @@ AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
     }
     lastGray_ = gray;
     kept_ = 1;
+    clearWheelInput();
     return outcome(Event::Seeded, Ack::Normal);
   }
 
@@ -236,6 +273,7 @@ AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
       lastGray_ = gray;
       calibration_.recordVerifiedNormalStep(decision.path.firstDelta);
       consecutiveNoScroll_ = 0;
+      clearWheelInput();
       state_ = State::Streaming;
       lookahead_.reset();
       heldF1_ = {};
@@ -261,6 +299,7 @@ AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
       ++kept_;
       lastGray_ = heldF1Gray_;
       consecutiveNoScroll_ = kAutoEndConfirmationProbes;
+      clearWheelInput(); // the probes after F1 moved nothing
       state_ = State::EndReached;
       lookahead_.reset();
       Outcome result = outcome(Event::ReachedEndAtSeam, Ack::Hold);
@@ -273,6 +312,8 @@ AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
       pausedBestEffort_ = decision.bestEffort;
       heldF2_ = cropped;
       heldF2Gray_ = gray;
+      if (pausedReason_ != AutoProbeDecision::PauseReason::Stationary)
+        markMoved();
       Outcome result = outcome(Event::Paused, Ack::Hold);
       result.pauseReason = pausedReason_;
       result.hasBestEffort = pausedBestEffort_.has_value();
@@ -290,6 +331,7 @@ AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
     heldF1_ = cropped;
     heldF1Gray_ = gray;
     stationaryProbes_ = 0;
+    markMoved();
     Outcome result = outcome(Event::ProbeStarted, Ack::Probe);
     result.estimate = match.classified;
     return result;
@@ -298,6 +340,27 @@ AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
   Outcome result;
   switch (estimate.motion.kind) {
   case MotionKind::Forward:
+    // Confidence alone cannot clear a poor match: when the real step is out
+    // of the matcher's reach (a missed tick, a sticky header, a short region,
+    // a notch that travels farther than the last) the best match within reach
+    // is an alias that can still stand out, even at a tick's length. Nothing
+    // in one pair tells it from a page that changed as it moved (an
+    // animation), so both stop the capture.
+    if (estimate.error > kMaxAmbiguousError) {
+      state_ = State::Paused;
+      pausedReason_ = AutoProbeDecision::PauseReason::StillAmbiguous;
+      pausedBestEffort_ =
+          ForwardMatchPath{estimate.motion.delta, 0, estimate.error};
+      heldF1_ = cropped;
+      heldF1Gray_ = gray;
+      heldF2_ = {};
+      heldF2Gray_ = {};
+      markMoved();
+      result = outcome(Event::Paused, Ack::Hold);
+      result.pauseReason = pausedReason_;
+      result.hasBestEffort = true;
+      break;
+    }
     if (accumulator_->wouldExceedBudget(estimate.motion.delta)) {
       // The streaming path is the one that repeats, so stop it at the budget
       // as a designed limit rather than an append failure.
@@ -319,6 +382,7 @@ AutoCapture::Outcome AutoCapture::feed(const QImage &input) {
     lastGray_ = gray;
     calibration_.recordVerifiedNormalStep(estimate.motion.delta);
     consecutiveNoScroll_ = 0;
+    clearWheelInput();
     result = outcome(Event::Appended, Ack::Normal);
     break;
   case MotionKind::Stationary:
@@ -357,8 +421,11 @@ AutoCapture::Outcome AutoCapture::continueAnyway() {
     return outcome(Event::Paused, Ack::Hold);
   QString error;
   const ForwardMatchPath path = *pausedBestEffort_;
+  // A streaming pause holds one frame; a lookahead pause holds two.
+  const bool heldPair = !heldF2_.isNull();
   if (!accumulator_->pushForward(heldF1_, path.firstDelta, error) ||
-      !accumulator_->pushForward(heldF2_, path.secondDelta, error)) {
+      (heldPair &&
+       !accumulator_->pushForward(heldF2_, path.secondDelta, error))) {
     state_ = State::Halted;
     haltReason_ = HaltReason::AppendFailed;
     Outcome result = outcome(Event::Halted, Ack::Hold);
@@ -366,9 +433,10 @@ AutoCapture::Outcome AutoCapture::continueAnyway() {
     result.error = error;
     return result;
   }
-  kept_ += 2;
-  lastGray_ = heldF2Gray_;
+  kept_ += heldPair ? 2 : 1;
+  lastGray_ = heldPair ? heldF2Gray_ : heldF1Gray_;
   ++unverifiedSeams_;
+  clearWheelInput();
   // An unverified seam never feeds the calibration.
   lookahead_.reset();
   heldF1_ = {};
@@ -384,7 +452,8 @@ AutoCapture::Outcome AutoCapture::continueAnyway() {
     result = outcome(Event::Committed, Ack::Normal);
   }
   result.firstDelta = path.firstDelta;
-  result.secondDelta = path.secondDelta;
+  result.secondDelta = heldPair ? path.secondDelta : 0;
+  pendingAck_ = result.ack;
   return result;
 }
 
@@ -398,17 +467,21 @@ void AutoCapture::abandonPause() {
   state_ = State::EndReached;
 }
 
-void AutoCapture::resumeFromEnd() {
+int AutoCapture::resumeFromEnd() {
   if (state_ != State::EndReached)
-    return;
+    return 0;
   // The last committed frame stays the reference, so the next scroll appends
   // to what is already there rather than starting a second capture.
+  const int rewind = notchesMoved_;
   lookahead_.reset();
   heldF1_ = {};
   heldF2_ = {};
   pausedBestEffort_.reset();
   consecutiveNoScroll_ = 0;
+  clearWheelInput(); // the caller takes the page back to the committed frame
+  pendingAck_ = Ack::Hold; // a new injector starts without scrolling
   state_ = State::Streaming;
+  return rewind;
 }
 
 QImage AutoCapture::finish(QString &error) {

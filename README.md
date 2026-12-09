@@ -2,6 +2,7 @@
 
 A native Wayland screenshot and annotation overlay for Niri. This is a Niri fork of
 [tobi/omasnap](https://github.com/tobi/omasnap); the integration records
+[docs/upstream-v1.27-integration.md](docs/upstream-v1.27-integration.md),
 [docs/upstream-v1.26-integration.md](docs/upstream-v1.26-integration.md),
 [docs/upstream-v1.25-integration.md](docs/upstream-v1.25-integration.md) and
 [docs/upstream-v1.21-integration.md](docs/upstream-v1.21-integration.md) say what it
@@ -86,10 +87,10 @@ preview keeps it on screen.
 - Verified PNG clipboard output through `wl-copy`/`wl-paste`, plus timestamped files
   under `~/Pictures/Screenshots` by default.
 - Open an image already on the clipboard directly in the annotation editor.
-- A recents shelf: the select overlay stacks small cards of the last five captures
-  along the right edge; hover to fan them out, click one to reopen it in the editor
-  with its layers still editable instead of taking a new screenshot. `H`
-  hides the shelf, and it stays hidden until `H` brings it back.
+- An opt-in recents shelf: press `H` in the select overlay to stack small cards
+  of the last five captures along the right edge; hover to fan them out, click one
+  to reopen it in the editor with its layers still editable instead of taking a new
+  screenshot. The shelf stays on until `H` hides it again.
 - Correct native-pixel export on fractional or integer-scaled monitors.
 
 ## Platform scope
@@ -223,6 +224,8 @@ omasnap --scroll
 Drag a region, then pick a direction: **Scroll ↓ / →** scrolls the page
 yourself while omasnap captures each step, and **Auto ↓ / →** scrolls it for
 you, one acknowledged notch at a time, stopping when the page stops moving.
+When Auto cannot verify a step, it pauses. Continue scrolls back to the last
+verified frame and tries again, and Done stitches what was verified.
 The frames are aligned and stitched into one image, copied, and shown in a timed
 preview. Keep it with the pin button, `Ctrl+P`, or `T` while hovered, or open its
 editor to annotate it; `Ctrl`+wheel zooms and the wheel scrolls it.
@@ -335,12 +338,13 @@ screenshot itself once the shelf has dropped that capture.
 
 Every completed capture keeps its working document, source plus operation log,
 on a shelf of the five most recent under
-`~/.local/state/omasnap/recent/` (`OMASNAP_RECENT_DIR` overrides). The select
-overlay shows them as a small stack of cards on the right; hovering fans them out
-and clicking one reopens that capture in the editor, undo history intact, in place
-of a new screenshot. `H` hides the shelf, and later captures keep it hidden until
-`H` shows it again. No annotation, Copy, Save, or pin action is required: the
-shot remains available after its preview card expires or closes. Dismissing
+`~/.local/state/omasnap/recent/` (`OMASNAP_RECENT_DIR` overrides). The shelf is
+hidden by default: press `H` in the select overlay to show them as a small stack
+of cards on the right; hovering fans them out and clicking one reopens that
+capture in the editor, undo history intact, in place of a new screenshot. Later
+captures keep the shelf shown until `H` hides it again. No annotation, Copy, Save,
+or pin action is required: the shot remains available after its preview card
+expires or closes. Dismissing
 the editor with `Esc` also remembers its current edits. Editing the same shot
 updates its existing entry; cancelling before selecting a capture adds nothing.
 If retaining a recent fails after Copy or Save, the worker keeps the existing
@@ -422,11 +426,11 @@ Install the corresponding Tesseract language data before adding a language to
 
 ## Controls
 
-The capture picker and fullscreen annotator show a readable shortcuts card in
-the lower left. Press `?` or click its **Shortcuts** header to close it; it stays
-closed for later captures until `?` brings it back. The card scrolls on shorter
-screens; `?` still types normally in a text annotation. The windowed editor keeps
-its guide above the toolbar.
+Press `?` in the capture picker or fullscreen annotator for a readable shortcuts
+card in the lower left. It is off by default; once opened it stays open for later
+captures until `?` or a click on its **Shortcuts** header closes it. The card
+scrolls on shorter screens; `?` still types normally in a text annotation. The
+windowed editor keeps its guide above the toolbar.
 
 ### Capture selection
 
@@ -457,7 +461,7 @@ the region.
 | `Enter` | In smart mode, capture the full focused output |
 | `Ctrl+A` | Select the full focused output |
 | Hover the right-edge stack | Fan out the five most recent captures; click one to reopen it |
-| `H` | Hide or show the recent captures; the choice is remembered (not in scrolling-region mode) |
+| `H` | Show or hide the recent captures (hidden by default); the choice is remembered (not in scrolling-region mode) |
 | `Esc` | Dismiss; cancel a selection drag if one is in progress |
 
 Region memory is stored in Omasnap's private runtime directory. It survives

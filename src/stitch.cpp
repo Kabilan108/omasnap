@@ -2,6 +2,7 @@
 #include "stitch.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cmath>
 #include <cstdint>
@@ -113,6 +114,12 @@ struct SearchSample {
 int crossMargin(int crossLen) {
   return std::min(crossLen / 12, std::max(0, crossLen - 1) / 2);
 }
+
+/// Between two frames, a strip at the region's edge (a scrollbar thumb, a
+/// tooltip) or a blinking cursor changes at most this many runs of
+/// consecutive lines. Page content that tells lines apart, such as line
+/// numbers, changes line after line.
+constexpr int kMaxStripRuns = 2;
 
 // unmatchable() sentinel.
 MotionEstimate unmatchable() {
@@ -238,6 +245,171 @@ MotionEstimate classifyMotionCropped(const GrayView &prev, const GrayView &cur,
           best.error, confidence};
 }
 
+std::size_t pixelIndex(const GrayView &view, Axis axis, int along, int cross) {
+  return axis == Axis::Vertical
+             ? static_cast<std::size_t>(along) * view.width + cross
+             : static_cast<std::size_t>(cross) * view.width + along;
+}
+
+/// Each line across the axis (a row for vertical motion, a column for
+/// horizontal) in three parts: the outer margin the sampled matcher skips at
+/// the start of the cross axis, the middle, and the margin at its end.
+constexpr int kStartMargin = 0;
+constexpr int kMiddle = 1;
+constexpr int kEndMargin = 2;
+constexpr int kLineParts = 3;
+using LineParts = std::array<int, kLineParts + 1>;
+using LineHash = std::array<std::uint64_t, kLineParts>;
+
+/// FNV-1a over the gray view's pixels in each part of each line.
+std::vector<LineHash> lineHashes(const GrayView &view, Axis axis,
+                                 const LineParts &bounds) {
+  std::vector<LineHash> hashes(view.axisLen(axis));
+  for (int along = 0; along < view.axisLen(axis); ++along)
+    for (int part = 0; part < kLineParts; ++part) {
+      std::uint64_t hash = 0xcbf29ce484222325ull;
+      for (int cross = bounds[part]; cross < bounds[part + 1]; ++cross)
+        hash = (hash ^ view.pixels[pixelIndex(view, axis, along, cross)]) *
+               0x100000001b3ull;
+      hashes[along][part] = hash;
+    }
+  return hashes;
+}
+
+/// Whether the lines in [first, first + count) that `differs` picks out form
+/// more than `limit` runs of consecutive lines.
+template <typename Differs>
+bool moreRunsThan(int limit, int first, int count, Differs &&differs) {
+  int runs = 0;
+  bool inRun = false;
+  for (int i = first; i < first + count; ++i) {
+    const bool differing = differs(i);
+    if (differing && !inRun && ++runs > limit)
+      return true;
+    inRun = differing;
+  }
+  return false;
+}
+
+/// The motion that reproduces the start margin and the middle of `cur` from
+/// `prev` exactly on the gray view (every pixel along the axis, every fourth
+/// across it), when exactly one shift does and standing still does not.
+///
+/// The outer margins hold what the sampled matcher skips: line numbers, which
+/// tell near-identical lines apart, at the start of the cross axis, and a
+/// scrollbar, or the edge of a pane beside the page, at its end. The end
+/// margin never picks the shift. A thumb moves a fraction of the page's
+/// distance, so lining it up, or leaving it out of the overlap, can single
+/// out a shift of repeated lines that the page did not make; and a pane that
+/// scrolls beside a still page of repeated lines changes there line after
+/// line, as line numbers would. Nor does it veto one: marks in a scrollbar's
+/// track and a minimap change there at their own rate.
+///
+/// Nor may a strip in the start margin (a thumb, a blinking cursor) single
+/// out a shift: every shift that reproduces the middle, and that the start
+/// margin disagrees with only where a strip would, competes with the one
+/// found. Standing still among them means no motion, and two of them mean no
+/// decision.
+std::optional<MotionEstimate> exactTranslation(const GrayView &prev,
+                                               const GrayView &cur, Axis axis,
+                                               std::optional<int> maxSourceDelta) {
+  const int axisLen = prev.axisLen(axis);
+  const int crossLen = prev.crossLen(axis);
+  const int margin = crossMargin(crossLen);
+  const LineParts bounds{0, margin, crossLen - margin, crossLen};
+  const std::vector<LineHash> before = lineHashes(prev, axis, bounds);
+  const std::vector<LineHash> after = lineHashes(cur, axis, bounds);
+  const auto same = [&](int part, int prevLine, int curLine) {
+    return before[prevLine][part] == after[curLine][part];
+  };
+  // Leading and trailing lines that did not change (fixed chrome) are left
+  // out, as the sampled matcher leaves them out, and the search covers the
+  // same shifts.
+  const auto unchanged = [&](int line) {
+    return same(kStartMargin, line, line) && same(kMiddle, line, line);
+  };
+  const int maxEdge = axisLen / kMaxStationaryScoringEdgeDen;
+  int lead = 0;
+  while (lead < maxEdge && unchanged(lead))
+    ++lead;
+  int trail = 0;
+  while (trail < maxEdge && unchanged(axisLen - 1 - trail))
+    ++trail;
+  const int len = axisLen - lead - trail;
+  if (len < kMinOverlapPixels + kMinMotionPixels)
+    return std::nullopt;
+  const int minOverlap =
+      std::min(std::max(len / kMinOverlapDen, kMinOverlapPixels), len - 1);
+  const int sourceScale = prev.sourceScale(axis);
+  int maxShift = len - minOverlap;
+  if (maxSourceDelta)
+    maxShift = std::min(*maxSourceDelta / sourceScale, maxShift);
+
+  // Forward (positive) shifts pair line i + shift of `prev` with line i of
+  // `cur`, as scoreShift does, over the whole overlap.
+  const auto prevLine = [](int shift, int i) { return shift >= 0 ? i + shift : i; };
+  const auto curLine = [](int shift, int i) { return shift >= 0 ? i : i - shift; };
+  const auto disagrees = [&](int shift, int part, int runs) {
+    return moreRunsThan(runs, lead, len - std::abs(shift), [&](int i) {
+      return !same(part, prevLine(shift, i), curLine(shift, i));
+    });
+  };
+  const auto candidate = [&](int shift) {
+    int startRuns = 0;
+    bool inRun = false;
+    for (int i = lead; i < lead + len - std::abs(shift); ++i) {
+      if (!same(kMiddle, prevLine(shift, i), curLine(shift, i)))
+        return false;
+      const bool differing = !same(kStartMargin, prevLine(shift, i), curLine(shift, i));
+      if (differing && !inRun && ++startRuns > kMaxStripRuns)
+        return false;
+      inRun = differing;
+    }
+    return true;
+  };
+  if (candidate(0))
+    return std::nullopt;
+  std::optional<int> found;
+  for (int shift = -maxShift; shift <= maxShift; ++shift) {
+    if (shift == 0 || !candidate(shift))
+      continue;
+    if (found)
+      return std::nullopt; // periodic even exactly
+    found = shift;
+  }
+  // The shift itself must reproduce the start margin: in a short overlap,
+  // line numbers that disagree on every line can be just a line or two.
+  if (!found || disagrees(*found, kStartMargin, 0))
+    return std::nullopt;
+  const int compared = len - std::abs(*found);
+  for (int i = lead; i < lead + compared; ++i)
+    for (int cross = 0; cross < bounds[kEndMargin]; ++cross)
+      if (prev.pixels[pixelIndex(prev, axis, prevLine(*found, i), cross)] !=
+          cur.pixels[pixelIndex(cur, axis, curLine(*found, i), cross)])
+        return std::nullopt;
+  // The shift proves motion only if the lines it compared did not stand
+  // still as well, on both frames' side of the overlap: blank or repeated
+  // lines match themselves shifted as well as unmoved, so a cursor blinking
+  // beside them proves nothing.
+  const auto stoodStill = [&](int first) {
+    for (int i = first; i < first + compared; ++i)
+      if (!same(kMiddle, i, i))
+        return false;
+    return !moreRunsThan(kMaxStripRuns, first, compared, [&](int i) {
+      return !same(kStartMargin, i, i);
+    });
+  };
+  if (stoodStill(lead) || stoodStill(lead + std::abs(*found)))
+    return std::nullopt;
+  const int sourceDelta = std::abs(*found) * sourceScale;
+  if (sourceDelta <= kMinMotionPixels)
+    return std::nullopt;
+  return MotionEstimate{
+      {*found > 0 ? MotionKind::Forward : MotionKind::Reverse, sourceDelta},
+      0.0,
+      kInf};
+}
+
 MotionEstimate classifyWithBound(const GrayView &prev, const GrayView &cur,
                                  Axis axis, std::optional<int> maxSourceDelta) {
   if (prev.width != cur.width || prev.height != cur.height ||
@@ -249,12 +421,24 @@ MotionEstimate classifyWithBound(const GrayView &prev, const GrayView &cur,
   if (axisLen < kMinOverlapPixels + kMinMotionPixels || crossLen < 2)
     return unmatchable();
   const StationaryEdges edges = stationaryScoringEdges(prev, cur, axis);
-  if (edges.lead + edges.trail > 0) {
-    const GrayView pc = prev.cropAxis(axis, edges.lead, axisLen - edges.trail);
-    const GrayView cc = cur.cropAxis(axis, edges.lead, axisLen - edges.trail);
-    return classifyMotionCropped(pc, cc, axis, maxSourceDelta);
-  }
-  return classifyMotionCropped(prev, cur, axis, maxSourceDelta);
+  const MotionEstimate sampled =
+      edges.lead + edges.trail > 0
+          ? classifyMotionCropped(
+                prev.cropAxis(axis, edges.lead, axisLen - edges.trail),
+                cur.cropAxis(axis, edges.lead, axisLen - edges.trail), axis,
+                maxSourceDelta)
+          : classifyMotionCropped(prev, cur, axis, maxSourceDelta);
+  // The samples skip the frame's outer twelfths and stride across the rest,
+  // so lines that differ only in a narrow column (line numbers beside
+  // repeated text) look unmoved to them, or aligned equally well at every
+  // multiple of the line height. Leaving out the lines that look unmoved at
+  // the ends can also put the scroll beyond the samples' reach, so that a
+  // shift the page did not make stands out. Frames that differ at all are
+  // checked for an exact translation, which stands over any verdict of the
+  // samples.
+  if (prev.pixels == cur.pixels)
+    return sampled;
+  return exactTranslation(prev, cur, axis, maxSourceDelta).value_or(sampled);
 }
 } // namespace
 
@@ -828,8 +1012,12 @@ bool forwardPathLess(const ForwardMatchPath &a, const ForwardMatchPath &b) {
   return a.secondDelta < b.secondDelta;
 }
 
-bool matcherGradeCandidate(const ForwardMatchCandidate &candidate) {
-  return std::isfinite(candidate.error) && candidate.error <= kMaxMatchError;
+/// A seam the lookahead may commit matches as closely as an Ambiguous pair
+/// must. The lookahead chooses among repeated alignments; it never rescues a
+/// poor one, which the normal path accepts only when it stands out from every
+/// other alignment, as a pair sent to the lookahead did not.
+bool commitGradeCandidate(const ForwardMatchCandidate &candidate) {
+  return std::isfinite(candidate.error) && candidate.error <= kMaxAmbiguousError;
 }
 
 /// The automatic worker uses `expectedNotches` wheel notches followed by a
@@ -881,26 +1069,25 @@ consistentForwardPaths(const ForwardCandidateSet &first,
   return paths;
 }
 
-ForwardCandidateSet matcherGradeSet(const ForwardCandidateSet &set) {
+ForwardCandidateSet commitGradeSet(const ForwardCandidateSet &set) {
   ForwardCandidateSet graded;
   graded.truncated = set.truncated;
   graded.searchMaxDelta = set.searchMaxDelta;
   for (const ForwardMatchCandidate &candidate : set.candidates)
-    if (matcherGradeCandidate(candidate))
+    if (commitGradeCandidate(candidate))
       graded.candidates.push_back(candidate);
   return graded;
 }
 
-/// Cumulatively consistent path for known-forward automatic capture; each
-/// candidate is error-filtered individually so a very good pair cannot mask
-/// a poor seam in the summed score.
+/// Cumulatively consistent path of commit-grade seams for known-forward
+/// automatic capture, chosen by the cadence prior.
 std::optional<ForwardMatchPath>
-bestMatcherGradeAutoPath(const ForwardCandidateSet &first,
-                         const ForwardCandidateSet &second,
-                         const ForwardCandidateSet &cumulative,
-                         int expectedNotches) {
-  std::vector<ForwardMatchPath> paths = consistentForwardPaths(
-      matcherGradeSet(first), matcherGradeSet(second), matcherGradeSet(cumulative));
+bestPeriodicAutoPath(const ForwardCandidateSet &first,
+                     const ForwardCandidateSet &second,
+                     const ForwardCandidateSet &cumulative,
+                     int expectedNotches) {
+  std::vector<ForwardMatchPath> paths =
+      consistentForwardPaths(first, second, cumulative);
   if (paths.empty())
     return std::nullopt;
   std::stable_sort(paths.begin(), paths.end(),
@@ -923,11 +1110,7 @@ bestUnverifiableAutoPath(const ForwardCandidateSet &first,
     return std::nullopt;
   std::vector<ForwardMatchPath> paths;
   for (const ForwardMatchCandidate &a : first.candidates) {
-    if (!matcherGradeCandidate(a))
-      continue;
     for (const ForwardMatchCandidate &b : second.candidates) {
-      if (!matcherGradeCandidate(b))
-        continue;
       const long sum = static_cast<long>(a.delta) + b.delta;
       if (sum <= *cumulative.searchMaxDelta)
         continue;
@@ -1085,48 +1268,54 @@ resolveForwardCandidateSets(const ForwardCandidateSet &first,
                             const ForwardCandidateSet &second,
                             const ForwardCandidateSet &cumulative,
                             bool allowPhysicalPrior, int expectedNotches) {
-  std::vector<ForwardMatchPath> paths =
+  // Only an explicit "continue anyway" may use this best effort, so it comes
+  // from every candidate; a commit comes from commit-grade seams alone.
+  std::vector<ForwardMatchPath> anyPaths =
       consistentForwardPaths(first, second, cumulative);
-  std::stable_sort(paths.begin(), paths.end(), forwardPathLess);
-  const std::optional<ForwardMatchPath> bestConsistent =
-      paths.empty() ? std::nullopt : std::optional(paths.front());
-  std::optional<ForwardMatchPath> fallback = bestConsistent;
-  if (!fallback)
-    fallback = bestIndependentPath(first, second);
-
+  std::stable_sort(anyPaths.begin(), anyPaths.end(), forwardPathLess);
   ForwardLookaheadResolution resolution;
-  if (!bestConsistent) {
+  resolution.tag = ForwardLookaheadResolution::Tag::Unresolved;
+  resolution.path = anyPaths.empty() ? bestIndependentPath(first, second)
+                                     : std::optional(anyPaths.front());
+
+  const ForwardCandidateSet gradedFirst = commitGradeSet(first);
+  const ForwardCandidateSet gradedSecond = commitGradeSet(second);
+  const ForwardCandidateSet gradedCumulative = commitGradeSet(cumulative);
+  std::vector<ForwardMatchPath> paths =
+      consistentForwardPaths(gradedFirst, gradedSecond, gradedCumulative);
+  std::stable_sort(paths.begin(), paths.end(), forwardPathLess);
+  // Grading may only withhold a commit, never hand it to a worse path: when
+  // the best consistent path lost a seam to grading, the capture pauses.
+  if (!anyPaths.empty() &&
+      (paths.empty() ||
+       errorLess(anyPaths.front().totalError, paths.front().totalError)))
+    return resolution;
+  if (paths.empty()) {
     if (allowPhysicalPrior) {
-      if (std::optional<ForwardMatchPath> path = bestUnverifiableAutoPath(
-              first, second, cumulative, expectedNotches)) {
+      if (const std::optional<ForwardMatchPath> path = bestUnverifiableAutoPath(
+              gradedFirst, gradedSecond, gradedCumulative, expectedNotches)) {
         resolution.tag = ForwardLookaheadResolution::Tag::LowErrorPeriodic;
         resolution.path = path;
-        return resolution;
       }
     }
-    resolution.tag = ForwardLookaheadResolution::Tag::Unresolved;
-    resolution.path = fallback;
     return resolution;
   }
 
   const bool unique =
       paths.size() < 2 ||
-      errorsAreDistinct(bestConsistent->totalError, paths[1].totalError);
+      errorsAreDistinct(paths.front().totalError, paths[1].totalError);
   if (unique && !first.truncated && !second.truncated && !cumulative.truncated) {
     resolution.tag = ForwardLookaheadResolution::Tag::Resolved;
-    resolution.path = bestConsistent;
+    resolution.path = paths.front();
     return resolution;
   }
   if (allowPhysicalPrior) {
-    if (std::optional<ForwardMatchPath> path = bestMatcherGradeAutoPath(
-            first, second, cumulative, expectedNotches)) {
+    if (const std::optional<ForwardMatchPath> path = bestPeriodicAutoPath(
+            gradedFirst, gradedSecond, gradedCumulative, expectedNotches)) {
       resolution.tag = ForwardLookaheadResolution::Tag::LowErrorPeriodic;
       resolution.path = path;
-      return resolution;
     }
   }
-  resolution.tag = ForwardLookaheadResolution::Tag::Unresolved;
-  resolution.path = bestConsistent;
   return resolution;
 }
 
@@ -1142,6 +1331,8 @@ ForwardLookahead::uniqueCandidateAtMost(int maxSourceDelta) const {
       return std::nullopt;
     match = candidate;
   }
+  if (match && !commitGradeCandidate(*match))
+    return std::nullopt;
   return match;
 }
 
@@ -1170,10 +1361,11 @@ ForwardLookahead::resolveWithPhysicalPrior(const GrayView &lookahead,
     ForwardLookaheadResolution resolution;
     resolution.tag = ForwardLookaheadResolution::Tag::StationaryProbe;
     StationaryProbeFirstMatch firstMatch;
+    const ForwardCandidateSet graded = commitGradeSet(first_);
     const std::optional<ForwardMatchCandidate> best =
-        first_.candidates.empty() ? std::nullopt
-                                  : std::optional(first_.candidates.front());
-    if (!first_.truncated && first_.candidates.size() == 1) {
+        graded.candidates.empty() ? std::nullopt
+                                  : std::optional(graded.candidates.front());
+    if (best && !first_.truncated && first_.candidates.size() == 1) {
       firstMatch.tag = StationaryProbeFirstMatch::Tag::Unique;
       firstMatch.candidate = best;
     } else {

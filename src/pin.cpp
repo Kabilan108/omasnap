@@ -96,6 +96,21 @@ QString sharedPinPath(const QString &path, const QString &shared,
              ? copySnapshotToScreenshots(path, error) : source.absoluteFilePath();
 }
 
+/// The name a returned edit is dragged out under: the saved screenshot's,
+/// marked as edited so a drop beside that unchanged file cannot replace it.
+QString editedDragFileName(const QString &origin, const QString &shared) {
+  QString named = shared;
+  OperationLog log;
+  QString ignored;
+  if (named.isEmpty() && loadSidecarOperationLog(origin, log, ignored))
+    named = log.savedPath;
+  if (named.isEmpty() && !PinSnapshotFile::isOwnedPath(origin))
+    named = origin;
+  if (named.isEmpty())
+    named = suggestedScreenshotPath();
+  return QFileInfo(named).completeBaseName() + QStringLiteral("-edited.png");
+}
+
 /// A program's name, seen through Nix's ".name-wrapped" executables.
 QString programName(const QString &executable) {
   QString name = QFileInfo(executable).fileName();
@@ -215,6 +230,8 @@ struct PinPreview {
   QImage image;
   QByteArray png;
   QImage drag;
+  QString dragName;
+  QString dragPath;
   bool replaced = false;
 };
 
@@ -260,6 +277,8 @@ public:
         image_ = preview.image;
         dragPng_ = preview.png;
         dragPreview_ = preview.drag;
+        editedDragName_ = preview.dragName;
+        editedDragPath_ = preview.dragPath;
         path_ = pinDocument_->previewPath();
         sharedPath_.clear();
         savedPath_.clear();
@@ -747,7 +766,10 @@ private:
       return;
     }
     documentLoading_ = true;
-    documentWatcher_.setFuture(QtConcurrent::run([document = pinDocument_] {
+    documentWatcher_.setFuture(QtConcurrent::run([document = pinDocument_,
+                                                  name = editedDragName_,
+                                                  origin = snapshotFile_.path(),
+                                                  shared = sharedPath_] {
       PinPreview result;
       OperationLog log;
       QString error;
@@ -760,9 +782,12 @@ private:
       if (file.open(QIODevice::ReadOnly)) {
         result.png = file.readAll();
         result.image = QImage::fromData(result.png, "PNG");
-        if (!result.image.isNull())
+        if (!result.image.isNull()) {
           result.drag = result.image.scaled(256, 256, Qt::KeepAspectRatio,
                                             Qt::SmoothTransformation);
+          result.dragName = name.isEmpty() ? editedDragFileName(origin, shared) : name;
+          result.dragPath = document->publishDragFile(result.dragName);
+        }
       }
       return result;
     }));
@@ -790,9 +815,9 @@ private:
   }
 
   [[nodiscard]] QString dragFilePath() const {
-    for (const QString &saved : {sharedPath_, savedPath_}) {
-      if (!saved.isEmpty() && QFileInfo::exists(saved))
-        return saved;
+    for (const QString &candidate : {sharedPath_, savedPath_, editedDragPath_}) {
+      if (!candidate.isEmpty() && QFileInfo::exists(candidate))
+        return candidate;
     }
     return path_;
   }
@@ -866,6 +891,8 @@ private:
   QString path_;
   QString sharedPath_;
   QString savedPath_;
+  QString editedDragName_;
+  QString editedDragPath_;
   quint64 previewRevision_ = 0;
   PinSnapshotFile snapshotFile_;
   PinSlotLock slotLock_;

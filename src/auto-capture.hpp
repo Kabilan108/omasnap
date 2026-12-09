@@ -25,6 +25,25 @@ inline constexpr int kAutoEndConfirmationProbes = 2;
 inline constexpr int kNotchesPerTick = 3;
 inline constexpr int kMaxNotchesPerTick = 12;
 inline constexpr int kProbeNotches = 1;
+/// Largest fraction of the region one automatic step may travel. A tick the
+/// page misses (a late paint, a swallowed wheel event) lands on top of the
+/// next one, so two steps (0.60 of the region) must stay within the matcher's
+/// reach (two thirds of the region). That margin is all there is, and the fit
+/// does not cover two cases:
+/// - Unchanged edges. The matcher leaves out what does not move, so a sticky
+///   header or footer shrinks its reach to two thirds of the moving part. Past
+///   about a tenth of the region, a doubled step is out of reach.
+/// - Short regions. A region shorter than one notch's travel divided by this
+///   fraction still takes one notch, which already travels more than this
+///   fraction; doubled, it can be out of reach.
+/// In both cases the doubled step can only match poorly, and streaming and
+/// the lookahead stop the capture rather than commit an alias.
+inline constexpr double kMaxStepFraction = 0.30;
+static_assert(2 * kMaxStepFraction < 1.0 - 1.0 / kMinOverlapDen);
+/// Notches per normal tick once one notch is known to move `perNotch` px
+/// across a region `extent` px long: as many as keep a step within
+/// kMaxStepFraction of the region, and at least one.
+[[nodiscard]] int fittedNotchesPerTick(int extent, double perNotch);
 
 /// Short history of fully verified normal auto-scroll steps. At a confirmed
 /// endpoint the final partial movement cannot exceed a stable full step,
@@ -107,7 +126,7 @@ public:
     ReachedEnd,       ///< second stationary cycle: content cannot advance
     ProbeStarted,     ///< ambiguous pair held; probing with one notch
     ProbeAgain,       ///< first stationary probe; probing once more
-    Committed,        ///< probe resolved: both held frames committed
+    Committed,        ///< probe resolved or kept anyway: held frames committed
     ReachedEndAtSeam, ///< end confirmed at an ambiguous seam; F1 committed
     Paused,           ///< cannot verify; held frames kept for an explicit choice
     Halted,           ///< unrecoverable; capture keeps only committed frames
@@ -126,7 +145,7 @@ public:
     Ack ack = Ack::Normal;
     MotionEstimate estimate;
     int firstDelta = 0;  ///< Committed / ReachedEndAtSeam
-    int secondDelta = 0; ///< Committed
+    int secondDelta = 0; ///< Committed (0 when one frame was held)
     HaltReason haltReason = HaltReason::None;
     AutoProbeDecision::PauseReason pauseReason =
         AutoProbeDecision::PauseReason::StillAmbiguous;
@@ -135,9 +154,13 @@ public:
   };
 
   explicit AutoCapture(Axis axis);
-  /// Updates the expected wheel-notch count per normal tick so cadence
-  /// tie-breaking and step calibration follow dynamic notch fitting.
+  /// Sets the wheel-notch count of a normal tick, the one each Ack::Normal
+  /// scrolls, so cadence tie-breaking, step calibration and the notch count
+  /// resumeFromEnd() reports follow dynamic notch fitting. Set it before the
+  /// first frame too when the first tick is not kNotchesPerTick.
   void setNotchesPerTick(int notches);
+  /// A streaming step that matches only poorly (error above
+  /// kMaxAmbiguousError) pauses with the step as the best effort.
   [[nodiscard]] Outcome feed(const QImage &cropped);
   /// Commit the paused best-effort path (an unverified seam the user chose to
   /// keep); counts toward unverifiedSeams().
@@ -147,9 +170,13 @@ public:
   /// Takes a finished session back to streaming, keeping every band it has.
   /// The end of a page and a capture that simply stopped scrolling look the
   /// same from here, both being a still screen, so resuming is the caller's
-  /// call, and
-  /// a page that really had ended just concludes again.
-  void resumeFromEnd();
+  /// call, and a page that really had ended just concludes again.
+  /// Returns how many wheel notches the page has moved past the last committed
+  /// frame: a pause leaves it a tick and a probe ahead, or two ticks and a
+  /// probe after a missed tick. Scroll them back before the next frame so it
+  /// is compared from where the committed one was taken. Notches no frame has
+  /// shown moving (stationary probes, a page that ended) are not counted.
+  [[nodiscard]] int resumeFromEnd();
   [[nodiscard]] QImage finish(QString &error);
   [[nodiscard]] bool started() const { return accumulator_.has_value(); }
   [[nodiscard]] bool reachedEnd() const { return state_ == State::EndReached; }
@@ -165,6 +192,16 @@ public:
 private:
   enum class State { Streaming, Probing, Paused, EndReached, Halted };
   Outcome outcome(Event event, Ack ack) const;
+  [[nodiscard]] Outcome consume(const QImage &input);
+  /// Counts the wheel input the last outcome's acknowledgment scrolled. It is
+  /// counted when the next frame arrives, at the notch count the caller
+  /// scrolled it with: the fit can change that count after an outcome.
+  void countAcknowledged();
+  /// The page shows the last committed frame: a frame was just committed, or
+  /// the caller scrolls back to it. No wheel input is outstanding.
+  void clearWheelInput();
+  /// The fed frame moved: the wheel input so far has reached the page.
+  void markMoved();
 
   Axis axis_;
   State state_ = State::Streaming;
@@ -181,6 +218,12 @@ private:
       AutoProbeDecision::PauseReason::StillAmbiguous;
   AutoStepCalibration calibration_;
   int notchesPerTick_ = kNotchesPerTick;
+  /// Wheel notches acknowledged since the last committed frame: those a later
+  /// frame showed reaching the page, and those no frame has shown moving
+  /// anything yet.
+  int notchesMoved_ = 0;
+  int notchesUnseen_ = 0;
+  Ack pendingAck_ = Ack::Hold;
   int blankFirstFrames_ = 0;
   int consecutiveNoScroll_ = 0;
   int kept_ = 0;

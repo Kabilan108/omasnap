@@ -160,8 +160,8 @@ struct ForwardCandidateSet {
 };
 /// What the known-forward matcher can establish about F0→F1 when a probe is
 /// stationary relative to F1: a unique non-truncated basin is safe to commit
-/// automatically; Ambiguous preserves a best-effort candidate for an explicit
-/// user choice.
+/// automatically; Ambiguous keeps the best candidate that matches closely
+/// enough to commit, if any.
 struct StationaryProbeFirstMatch {
   enum class Tag { Unique, Ambiguous };
   Tag tag = Tag::Ambiguous;
@@ -171,6 +171,8 @@ struct StationaryProbeFirstMatch {
 };
 /// Result of resolving an ambiguous forward pair with one lookahead frame.
 struct ForwardLookaheadResolution {
+  /// Resolved and LowErrorPeriodic paths are built only from seams that match
+  /// as closely as an Ambiguous pair must (kMaxAmbiguousError).
   enum class Tag {
     Resolved,        ///< all three comparisons agree on a distinct path
     LowErrorPeriodic,///< accepted using the auto worker's known direction
@@ -195,8 +197,8 @@ public:
     return first_.candidates;
   }
   /// The only retained candidate no larger than a trusted physical bound
-  /// (e.g. a previously observed full auto step); never narrows a truncated
-  /// search.
+  /// (e.g. a previously observed full auto step), if it matches closely
+  /// enough to commit; never narrows a truncated search.
   [[nodiscard]] std::optional<ForwardMatchCandidate>
   uniqueCandidateAtMost(int maxSourceDelta) const;
   /// Strict three-frame resolution (no physical-motion prior).

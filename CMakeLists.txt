@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(omasnap VERSION 2026.11.24 LANGUAGES C CXX)
+project(omasnap VERSION 2026.12.09 LANGUAGES C CXX)
 # The upstream commit this release integrates, as `git describe --tags --long
 # --match 'upstream/*'` names it without the "upstream/" prefix.
-set(OMASNAP_UPSTREAM_BASE "v1.26.3-0-gc382a92")
+set(OMASNAP_UPSTREAM_BASE "v1.27.0-0-gb894dc8")
 include(GNUInstallDirs)
 include(CTest)
 set(CMAKE_AUTOMOC ON)

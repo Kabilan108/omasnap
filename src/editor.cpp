@@ -1126,7 +1126,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
       (quickOutputMode_ == QuickOutputMode::None ||
        quickOutputMode_ == QuickOutputMode::CopyAndPreview)) {
     startupTimingMark("recent shelf load dispatch starting");
-    recentsHidden_ = stateMarkerSet(QStringLiteral("recents-hidden"));
+    recentsHidden_ = !stateMarkerSet(QStringLiteral("recents-shown"));
     loadRecents();
     startupTimingMark("recent shelf load dispatched");
   }
@@ -4581,7 +4581,7 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     if (event->key() == Qt::Key_H && !event->modifiers() && !scrollMode_) {
       if (!event->isAutoRepeat() && !recents_.isEmpty()) {
         recentsHidden_ = !recentsHidden_;
-        setStateMarker(QStringLiteral("recents-hidden"), recentsHidden_);
+        setStateMarker(QStringLiteral("recents-shown"), !recentsHidden_);
         if (recentsHidden_)
           setRecentsOpen(false);
         else

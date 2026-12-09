@@ -6,6 +6,7 @@
 #include <QFutureWatcher>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QMouseEvent>
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -35,13 +36,19 @@ struct SetupState {
   std::atomic<bool> offGuiThread{false};
   std::shared_ptr<std::atomic<bool>> stop;
 };
+
+bool settleFor(QObject *context, int ms) {
+  bool settled = false;
+  QTimer::singleShot(ms, context, [&settled] { settled = true; });
+  return waitUntil([&] { return settled; });
+}
 } // namespace
 
 bool runScrollStartupSmoke(QString &error) {
   // A cancelled setup must return before probing the real compositor.
   auto cancelled = std::make_shared<std::atomic<bool>>(true);
   if (spawnScrollInjector(cancelled, std::make_shared<stitch::CaptureHandshake>(),
-                          0, 0, stitch::Axis::Vertical, QString(), error)) {
+                          0, 0, 0, stitch::Axis::Vertical, QString(), error)) {
     error = QStringLiteral("Cancelled injector unexpectedly started");
     return false;
   }
@@ -56,6 +63,91 @@ bool runScrollStartupSmoke(QString &error) {
   MonitorInfo monitor;
   monitor.geometry = QRect(0, 0, 800, 600);
   monitor.scale = 1;
+  // The press on Auto or Continue is still down when setup is asked to
+  // start. A pointer parked then keeps the overlay as its focus after the
+  // release, so setup must wait for it; Back while waiting drops the start.
+  const auto setupWaitsForRelease = [&monitor, &error] {
+    auto panel = std::make_unique<ScrollCapturePanel>(monitor, nullptr, nullptr);
+    panel->resize(800, 600);
+    panel->region_ = QRect(100, 100, 400, 300);
+    panel->phase_ = ScrollCapturePanel::Phase::Capturing;
+    panel->mode_ = ScrollCapturePanel::Mode::Auto;
+    const auto setups = std::make_shared<std::atomic<int>>(0);
+    // Fails, so the Continue path only marks the capture stalled: there is
+    // deliberately no Worker for a capture loop here.
+    panel->injectorStarter_ = [setups](auto, auto, int, int, int, auto,
+                                       const QString &, QString &setupError) {
+      ++*setups;
+      setupError = QStringLiteral("deliberate setup failure");
+      return false;
+    };
+    const QPointF away(10, 10);
+    QMouseEvent press(QEvent::MouseButtonPress, away, away, Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, away, away, Qt::LeftButton,
+                        Qt::NoButton, Qt::NoModifier);
+
+    panel->mousePressEvent(&press);
+    panel->startInjector(true);
+    if (!settleFor(panel.get(), 200) || *setups != 0) {
+      error = QStringLiteral("Auto-scroll setup ran while the press was down");
+      return false;
+    }
+    panel->mouseReleaseEvent(&release);
+    if (!waitUntil([&] { return panel->autoStalled_; }) || *setups != 1) {
+      error = QStringLiteral("Auto-scroll setup did not run on the release");
+      return false;
+    }
+
+    panel->autoStalled_ = false;
+    panel->mousePressEvent(&press);
+    panel->startInjector(true);
+    panel->returnToModeChoice();
+    panel->mouseReleaseEvent(&release);
+    if (!settleFor(panel.get(), 200) || *setups != 1 ||
+        panel->phase_ != ScrollCapturePanel::Phase::Selected) {
+      error = QStringLiteral("Back left a pending auto-scroll start behind");
+      return false;
+    }
+    return true;
+  };
+  if (!setupWaitsForRelease())
+    return false;
+  // Continue hands its injector the notches the page sits past the last
+  // committed frame, and a setup that fails keeps them for the next Continue.
+  const auto continueScrollsBack = [&monitor, &error] {
+    auto panel = std::make_unique<ScrollCapturePanel>(monitor, nullptr, nullptr);
+    panel->resize(800, 600);
+    panel->region_ = QRect(100, 100, 400, 300);
+    panel->phase_ = ScrollCapturePanel::Phase::Capturing;
+    panel->mode_ = ScrollCapturePanel::Mode::Auto;
+    const auto received = std::make_shared<std::atomic<int>>(-1);
+    // Fails, so only the stall is reported: there is no Worker here.
+    panel->injectorStarter_ = [received](auto, auto, int, int, int rewind, auto,
+                                         const QString &, QString &setupError) {
+      received->store(rewind);
+      setupError = QStringLiteral("deliberate setup failure");
+      return false;
+    };
+    panel->autoRewindNotches_ = 11;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      received->store(-1);
+      panel->autoStalled_ = false;
+      panel->startInjector(true);
+      if (!waitUntil([&] { return panel->autoStalled_; }) ||
+          received->load() != 11 || panel->autoRewindNotches_ != 11) {
+        error = QStringLiteral("Continue did not hand its injector the notches "
+                               "to scroll back (attempt %1 got %2, kept %3)")
+                    .arg(attempt + 1)
+                    .arg(received->load())
+                    .arg(panel->autoRewindNotches_);
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!continueScrollsBack())
+    return false;
   const auto state = std::make_shared<SetupState>();
   const auto cleanup = qScopeGuard([state] { state->unblock = true; });
   auto panel = std::make_unique<ScrollCapturePanel>(monitor, nullptr, nullptr);
@@ -108,7 +200,7 @@ bool runScrollStartupSmoke(QString &error) {
     return false;
   }
   panel->mode_ = ScrollCapturePanel::Mode::Auto;
-  panel->injectorStarter_ = [state](auto stop, auto, int, int, auto,
+  panel->injectorStarter_ = [state](auto stop, auto, int, int, int, auto,
                                   const QString &, QString &) {
     state->stop = std::move(stop);
     state->offGuiThread = !QThread::isMainThread();
@@ -138,7 +230,7 @@ bool runScrollStartupSmoke(QString &error) {
     return false;
   }
   panel->phase_ = ScrollCapturePanel::Phase::Capturing;
-  panel->injectorStarter_ = [](auto, auto, int, int, auto,
+  panel->injectorStarter_ = [](auto, auto, int, int, int, auto,
                                const QString &, QString &spawnError) {
     spawnError = QStringLiteral("deliberate setup failure");
     return false;
@@ -168,7 +260,7 @@ bool runScrollStartupSmoke(QString &error) {
   // shared cancellation state belong to that job.
   const auto dying = std::make_shared<SetupState>();
   const auto unblockDying = qScopeGuard([dying] { dying->unblock = true; });
-  panel->injectorStarter_ = [dying](auto stop, auto, int, int, auto,
+  panel->injectorStarter_ = [dying](auto stop, auto, int, int, int, auto,
                                   const QString &, QString &) {
     dying->stop = std::move(stop);
     dying->entered.store(true, std::memory_order_release);

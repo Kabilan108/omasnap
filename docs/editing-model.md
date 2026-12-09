@@ -62,8 +62,10 @@ Opening a pin for annotation leaves its compositor window in place. A private
 copy retains the pristine source and operation log; `Esc` commits any text draft,
 dismisses the annotator, and updates the pin's rendered preview. Reopening reads
 the source and log, so undo still works. Copying, dragging, or revealing the pin
-shares only the rendered preview. The pin handoff never overwrites the original user file,
-and the last pin/editor owner removes the private source, log, and preview together.
+shares only the rendered preview. Drag-out offers it as `<saved name>-edited.png`
+in a private runtime directory, so a drop beside the saved screenshot cannot replace it.
+The pin handoff never overwrites the original user file, and the last pin/editor owner
+removes the private source, log, preview, and drag file together.
 
 Scrolling captures retain the monitor's scale when they become editable
 documents. Their native pixels stay intact; only the logical presentation size

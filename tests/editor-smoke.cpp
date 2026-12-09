@@ -932,9 +932,34 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
       return false;
     }
     auto *guide = editor.findChild<ShortcutGuide *>();
-    if (!guide || !guide->isVisible() || !guide->expanded()) {
-      error = QStringLiteral("Shortcut guide did not open by default");
+    if (!guide || guide->isVisible() || guide->expanded()) {
+      error = QStringLiteral("Shortcut guide opened without being asked for");
       return false;
+    }
+    const QString shownMarker =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
+            .filePath(QStringLiteral("shortcuts-shown"));
+    QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
+    if (!guide->expanded() || !QTest::qWaitFor([&] { return guide->isVisible(); }) ||
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
+      error = QStringLiteral("Question mark did not open the shortcut card");
+      return false;
+    }
+    {
+      CaptureEditor next(capture, mode);
+      next.setSuppressSnapshots(true);
+      next.resize(1200, 800);
+      next.show();
+      if (!QTest::qWaitForWindowExposed(&next)) {
+        error = QStringLiteral("Second shortcut guide window was not exposed");
+        return false;
+      }
+      auto *nextGuide = next.findChild<ShortcutGuide *>();
+      if (!nextGuide || !nextGuide->expanded() || !nextGuide->isVisible()) {
+        error = QStringLiteral("An opened shortcut card was not remembered");
+        return false;
+      }
+      next.close();
     }
     const QPoint local(5, 18);
     const QImage card = guide->grab().toImage();
@@ -966,32 +991,13 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
       error = QStringLiteral("Hiding the shortcut card changed the toolbar");
       return false;
     }
-    const QString hiddenMarker =
-        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
-            .filePath(QStringLiteral("shortcuts-hidden"));
-    if (!QTest::qWaitFor([&] { return QFile::exists(hiddenMarker); })) {
+    if (!QTest::qWaitFor([&] { return !QFile::exists(shownMarker); })) {
       error = QStringLiteral("Closing the shortcut card was not remembered");
       return false;
     }
-    {
-      CaptureEditor next(capture, mode);
-      next.setSuppressSnapshots(true);
-      next.resize(1200, 800);
-      next.show();
-      if (!QTest::qWaitForWindowExposed(&next)) {
-        error = QStringLiteral("Second shortcut guide window was not exposed");
-        return false;
-      }
-      auto *nextGuide = next.findChild<ShortcutGuide *>();
-      if (!nextGuide || nextGuide->expanded() || nextGuide->isVisible()) {
-        error = QStringLiteral("A closed shortcut card reopened on the next capture");
-        return false;
-      }
-      next.close();
-    }
     QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
     if (!guide->expanded() || !QTest::qWaitFor([&] { return guide->isVisible(); }) ||
-        !QTest::qWaitFor([&] { return !QFile::exists(hiddenMarker); })) {
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
       error = QStringLiteral("Question mark did not bring the shortcut card back");
       return false;
     }
@@ -1003,7 +1009,7 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
     }
     QTest::keyClick(&editor, Qt::Key_Question, Qt::ShiftModifier);
     if (!QTest::qWaitFor([&] { return guide->isVisible(); }) ||
-        !QTest::qWaitFor([&] { return !QFile::exists(hiddenMarker); })) {
+        !QTest::qWaitFor([&] { return QFile::exists(shownMarker); })) {
       error = QStringLiteral("Question mark did not reopen a card closed from its header");
       return false;
     }
@@ -1042,22 +1048,13 @@ bool runShortcutGuideSmoke(QApplication &application, QString &error) {
         return false;
       }
     }
+    // Leave the card closed, as it starts, for the next mode and later tests.
+    guide->setExpanded(false);
     editor.close();
+    finishSavingStateMarkers();
   }
   return true;
 }
-
-// Canvas tests keep the reference card collapsed, as a user can, so its
-// deliberate overlap does not conceal the annotation pixels being tested.
-class CollapseShortcutGuides final : public QObject {
-  bool eventFilter(QObject *watched, QEvent *event) override {
-    if (event->type() == QEvent::Show) {
-      if (auto *guide = qobject_cast<ShortcutGuide *>(watched))
-        guide->setExpanded(false);
-    }
-    return QObject::eventFilter(watched, event);
-  }
-};
 
 bool runTextBandDetectionCheck(QString &error) {
   for (const qreal scale : {1.0, 2.0}) {
@@ -6162,6 +6159,10 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       error = QStringLiteral("Select overlay did not list the shelved capture");
       return false;
     }
+    if (editor.recentsHiddenForTest()) {
+      error = QStringLiteral("Shelf check needs the opted-into shelf shown");
+      return false;
+    }
     const QPoint restingOnStack =
         editor.recentCardRectForTest(0).center().toPoint();
     QCursor::setPos(editor.mapToGlobal(restingOnStack));
@@ -6296,6 +6297,13 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
     }
     again.close();
     finishSavingStateMarkers();
+    const QString shownMarker =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::StateLocation))
+            .filePath(QStringLiteral("recents-shown"));
+    if (QFile::exists(shownMarker)) {
+      error = QStringLiteral("Hiding the recents shelf was not remembered");
+      return false;
+    }
     {
       CaptureEditor hidden(capture, CaptureEditor::CaptureMode::Region);
       hidden.resize(800, 600);
@@ -6312,6 +6320,11 @@ bool runRecentsShelfSmoke(QApplication &application, QString &error) {
       if (hidden.recentsHiddenForTest() ||
           hidden.recentCardRectForTest(0).isNull()) {
         error = QStringLiteral("H did not bring the recents shelf back");
+        return false;
+      }
+      finishSavingStateMarkers();
+      if (!QFile::exists(shownMarker)) {
+        error = QStringLiteral("Showing the recents shelf was not remembered");
         return false;
       }
       // Past selection, H is the highlighter and types into a text draft.
@@ -12403,6 +12416,9 @@ int main(int argc, char **argv) {
   if (!smokeState.isValid())
     return 18;
   qputenv("XDG_STATE_HOME", smokeState.path().toUtf8());
+  // The recents shelf is opt-in; the shelf tests run with it opted into.
+  setStateMarker(QStringLiteral("recents-shown"), true);
+  finishSavingStateMarkers();
 
   // Live output capture against a real compositor (the smoke's own Wayland
   // connection; Qt's platform does not matter): open a session on the named
@@ -12459,8 +12475,6 @@ int main(int argc, char **argv) {
     qWarning().noquote() << snapshotError;
     return 216;
   }
-  CollapseShortcutGuides collapseGuides;
-  application.installEventFilter(&collapseGuides);
   if (!runScrollFocusSmoke(snapshotError)) {
     qWarning().noquote() << snapshotError;
     return 224;
