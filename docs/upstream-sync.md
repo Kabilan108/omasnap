@@ -16,6 +16,11 @@ skip list. Remove an entry when its reason no longer holds.
 Newest first. One line per cycle that reached a proposal: date, upstream head
 examined, outcome.
 
+- 2026-12-22: merged upstream `f6af4dd` (#288) with no content taken: it rewords
+  the platform-theme comments and docs around Omarchy's `qtengine`, and the fork's
+  desktop-neutral text already covers it. No behaviour change and no release;
+  2026.12.09 stays current.
+
 - 2026-12-08: integrated upstream `v1.27.0` (`b894dc8`): ported #261 with the shelf
   toggle on `H`. Fixed fork #6 and fork #11, auto scroll never scrolling after a held
   click, and seams auto scroll spliced silently (it now pauses instead). Shipped as
